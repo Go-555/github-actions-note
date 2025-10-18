@@ -130,7 +130,7 @@ jobs:
         run: |
           RESEARCH_REPORT=$(echo "$RESEARCH_B64" | base64 -d)
           PROMPT=$(cat <<EOF
-          あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {"title":"記事タイトル", "draftBody":"記事本文...", "tags":["タグ1"]} という形式のJSONだけにしてください。本文は4000〜600GLISH文字で、見出しや箇条書きを含めてください。
+          あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {"title":"記事タイトル", "draftBody":"記事本文...", "tags":["タグ1"]} という形式のJSONだけにしてください。本文は4000文字以上で、見出しや箇条書きを含めてください。
           ---
           テーマ: ${THEME}
           ターゲット: ${TARGET}
@@ -144,18 +144,18 @@ jobs:
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           DRAFT_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           echo "$DRAFT_JSON" > final.json
-      - name: Collect final json
+      - name: Set final_json output
         id: collect
         run: |
           JSON_CONTENT=$(cat final.json)
-          # Multiline strings in outputs require a specific format
-          echo "final_json<<EOF" >> $GITHUB_OUTPUT
+          EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
+          echo "final_json<<$EOF" >> $GITHUB_OUTPUT
           echo "$JSON_CONTENT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          echo "$EOF" >> $GITHUB_OUTPUT
   
   post:
     name: Post to note.com (Playwright)
-    needs: write # Changed from factcheck
+    needs: write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
@@ -181,8 +181,8 @@ jobs:
           (async () => {
             try {
               const finalJsonString = process.env.FINAL_JSON_STRING;
-              if (!finalJsonString || finalJsonString === 'null') {
-                console.error('Error: FINAL_JSON_STRING is empty or null.');
+              if (!finalJsonString || finalJsonString.trim() === '') {
+                console.error('Error: FINAL_JSON_STRING is empty.');
                 process.exit(1);
               }
               const finalJson = JSON.parse(finalJsonString);
@@ -201,7 +201,7 @@ jobs:
               const context = await browser.newContext({ storageState: statePath });
               const page = await context.newPage();
               
-              await page.goto('https://editor.note.com/new', { waitUntil: 'networkidle', timeout: 60000 });
+              await page.goto('https://editor.note.com/new', { waitUntil: 'networkidle', timeout: 90000 });
               
               const titleSelector = 'textarea[placeholder*="タイトル"]';
               await page.waitForSelector(titleSelector, { timeout: 60000 });
@@ -216,7 +216,7 @@ jobs:
 
               if (isPublic) {
                 await page.click('button:has-text("公開に進む")');
-                await page.waitForTimeout(2000);
+                await page.waitForSelector('div[role="dialog"] button:has-text("投稿")', { timeout: 10000 });
                 await page.click('div[role="dialog"] button:has-text("投稿")');
               } else {
                 await page.click('button:has-text("下書き保存")');
@@ -228,6 +228,9 @@ jobs:
 
             } catch (error) {
               console.error("An error occurred during Playwright execution:", error);
+              if (typeof page !== 'undefined') {
+                await page.screenshot({ path: 'error_screenshot.png' });
+              }
               process.exit(1);
             }
           })();
