@@ -59,44 +59,30 @@ jobs:
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl
       - name: Research with Gemini and Tavily
         run: |
           echo "Step 1: Generating search queries..."
-          QUERY_PROMPT=$(cat <<EOF
-          以下のテーマとターゲットに基づき、リサーチレポートを作成するための効果的な日本語の検索クエリを5つ考えてください。JSON配列(["クエリ1",...])で出力してください。
-          テーマ: ${THEME}
-          ターゲット: ${TARGET}
-          EOF
-          )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$QUERY_PROMPT" '{contents: [{parts: [{text: $prompt}]}]}')
+          QUERY_PROMPT=$(jq -n --arg theme "$THEME" --arg target "$TARGET" '{"prompt": "以下のテーマとターゲットに基づき、リサーチレポートを作成するための効果的な日本語の検索クエリを5つ考えてください。JSON配列([\"クエリ1\",...])で出力してください。\n\nテーマ: \($theme)\nターゲット: \($target)"}')
+          JSON_PAYLOAD=$(jq -n --argjson p "$QUERY_PROMPT" '{contents: [{parts: [$p]}]}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           SEARCH_QUERIES_TEXT=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' | sed 's/```json//g; s/```//g')
           SEARCH_QUERIES=$(echo "$SEARCH_QUERIES_TEXT" | jq -c '.')
-          if [ -z "$SEARCH_QUERIES" ] || [ "$SEARCH_QUERIES" = "null" ]; then SEARCH_QUERIES=$(jq -n --arg t "$THEME" '[$t]'); fi
+          if [[ -z "$SEARCH_QUERIES" || "$SEARCH_QUERIES" == "null" ]]; then SEARCH_QUERIES=$(jq -n --arg t "$THEME" '[$t]'); fi
           
           echo "Step 2: Performing search with Tavily..."
           SEARCH_CONTEXT=""
           for q in $(echo "${SEARCH_QUERIES}" | jq -r '.[]'); do
-            TAVILY_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "$q" '{api_key: $key, query: $query, search_depth: "advanced", max_results: 5}')
+            TAVILY_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "$q" '{api_key: $key, query: $query, search_depth: "advanced", max_results: 3}')
             TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$TAVILY_PAYLOAD" https://api.tavily.com/search)
             RESULTS=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | "Title: \(.title)\nURL: \(.url)\nContent: \(.content)\n" ')
             if [ -n "$RESULTS" ]; then SEARCH_CONTEXT="${SEARCH_CONTEXT}--- 検索クエリ「${q}」の結果 ---\n${RESULTS}\n"; fi
           done
           
           echo "Step 3: Generating research report..."
-          REPORT_PROMPT=$(cat <<EOF
-          あなたはプロのリサーチャーです。提供された検索結果に基づき、日本語で詳細なリサーチレポートを作成してください。レポートには必ずMarkdown形式で出典リンクを含めてください。2000文字以上で構造化された文章にしてください。
-          テーマ: ${THEME}
-          ターゲット: ${TARGET}
-          検索結果:
-          ${SEARCH_CONTEXT}
-          EOF
-          )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$REPORT_PROMPT" '{contents: [{parts: [{text: $prompt}]}]}')
+          REPORT_PROMPT=$(jq -n --arg theme "$THEME" --arg target "$TARGET" --arg context "$SEARCH_CONTEXT" '{"prompt": "あなたはプロのリサーチャーです。提供された検索結果に基づき、日本語で詳細なリサーチレポートを作成してください。レポートには必ずMarkdown形式で出典リンクを含めてください。2000文字以上で構造化された文章にしてください。\n\nテーマ: \($theme)\nターゲット: \($target)\n検索結果:\n\($context)"}')
+          JSON_PAYLOAD=$(jq -n --argjson p "$REPORT_PROMPT" '{contents: [{parts: [$p]}]}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           REPORT_TEXT=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           
@@ -113,45 +99,30 @@ jobs:
     needs: research
     runs-on: ubuntu-latest
     outputs:
-      final_json: ${{ steps.collect.outputs.final_json }}
+      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
-      INPUT_TAGS: ${{ github.event.inputs.tags }}
       RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
     steps:
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
       - name: Generate draft
-        id: generate_draft
         run: |
           RESEARCH_REPORT=$(echo "$RESEARCH_B64" | base64 -d)
-          PROMPT=$(cat <<EOF
-          あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {"title":"記事タイトル", "draftBody":"記事本文...", "tags":["タグ1"]} という形式のJSONだけにしてください。本文は4000文字以上で、見出しや箇条書きを含めてください。
-          ---
-          テーマ: ${THEME}
-          ターゲット: ${TARGET}
-          リサーチ内容:
-          ${RESEARCH_REPORT}
-          伝えたいこと: ${MESSAGE}
-          読後のアクション: ${CTA}
-          EOF
-          )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
+          PROMPT=$(jq -n --arg theme "$THEME" --arg target "$TARGET" --arg research "$RESEARCH_REPORT" --arg message "$MESSAGE" --arg cta "$CTA" '{"prompt": "あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {\"title\":\"記事タイトル\", \"draftBody\":\"記事本文...\", \"tags\":[\"タグ1\"]} という形式のJSONだけにしてください。本文は4000文字以上で、見出しや箇条書きを含めてください。\n---\nテーマ: \($theme)\nターゲット: \($target)\nリサーチ内容:\n\($research)\n伝えたいこと: \($message)\n読後のアクション: \($cta)"}')
+          JSON_PAYLOAD=$(jq -n --argjson p "$PROMPT" '{contents: [{parts: [$p]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           DRAFT_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           echo "$DRAFT_JSON" > final.json
-      - name: Set final_json output
+      - name: Collect final json
         id: collect
         run: |
-          JSON_CONTENT=$(cat final.json)
-          EOF=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
-          echo "final_json<<$EOF" >> $GITHUB_OUTPUT
-          echo "$JSON_CONTENT" >> $GITHUB_OUTPUT
-          echo "$EOF" >> $GITHUB_OUTPUT
+          b64=$(base64 -w 0 final.json)
+          echo "final_json_b64=${b64}" >> $GITHUB_OUTPUT
   
   post:
     name: Post to note.com (Playwright)
@@ -161,7 +132,7 @@ jobs:
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
       STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      FINAL_JSON_STRING: ${{ needs.write.outputs.final_json }}
+      FINAL_JSON_B64: ${{ needs.write.outputs.final_json_b64 }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -172,17 +143,18 @@ jobs:
           npm init -y
           npm i playwright
           npx playwright install --with-deps chromium
-      - name: Post to note
+      - name: Decode Final JSON and Post
         run: |
+          echo "${FINAL_JSON_B64}" | base64 -d > final.json
           node - <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
           
           (async () => {
             try {
-              const finalJsonString = process.env.FINAL_JSON_STRING;
+              const finalJsonString = fs.readFileSync('final.json', 'utf-8');
               if (!finalJsonString || finalJsonString.trim() === '') {
-                console.error('Error: FINAL_JSON_STRING is empty.');
+                console.error('Error: Decoded final.json is empty.');
                 process.exit(1);
               }
               const finalJson = JSON.parse(finalJsonString);
