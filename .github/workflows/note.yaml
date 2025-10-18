@@ -51,20 +51,19 @@ jobs:
   research:
     name: Research (Gemini + Tavily)
     runs-on: ubuntu-latest
+    outputs:
+      research_b64: ${{ steps.collect.outputs.research_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
-    outputs:
-      research_b64: ${{ steps.collect.outputs.research_b64 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
       - name: Research with Gemini and Tavily
-        id: research_step
         run: |
           echo "Step 1: Generating search queries..."
           QUERY_PROMPT=$(cat <<EOF
@@ -114,7 +113,7 @@ jobs:
     needs: research
     runs-on: ubuntu-latest
     outputs:
-      draft_json_b64: ${{ steps.collect.outputs.draft_json_b64 }}
+      final_json: ${{ steps.collect.outputs.final_json }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
@@ -127,10 +126,11 @@ jobs:
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
       - name: Generate draft
+        id: generate_draft
         run: |
           RESEARCH_REPORT=$(echo "$RESEARCH_B64" | base64 -d)
           PROMPT=$(cat <<EOF
-          あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {"title":"記事タイトル", "draftBody":"記事本文...", "tags":["タグ1"]} という形式のJSONだけにしてください。本文は4000〜6000文字で、見出しや箇条書きを含めてください。
+          あなたはプロのWebライターです。note.com向けの長文記事を日本語で生成してください。出力は必ず {"title":"記事タイトル", "draftBody":"記事本文...", "tags":["タグ1"]} という形式のJSONだけにしてください。本文は4000〜600GLISH文字で、見出しや箇条書きを含めてください。
           ---
           テーマ: ${THEME}
           ターゲット: ${TARGET}
@@ -143,51 +143,25 @@ jobs:
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           DRAFT_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          mkdir -p .note-artifacts
-          echo "$DRAFT_JSON" > .note-artifacts/draft.json
-      - name: Collect draft
+          echo "$DRAFT_JSON" > final.json
+      - name: Collect final json
         id: collect
         run: |
-          b64=$(base64 -w 0 .note-artifacts/draft.json)
-          echo "draft_json_b64=${b64}" >> $GITHUB_OUTPUT
-
-  factcheck:
-    name: Fact-check (Gemini)
-    needs: write
-    runs-on: ubuntu-latest
-    outputs:
-      final_json: ${{ steps.collect.outputs.final_json }}
-    env:
-      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-      DRAFT_JSON_B64: ${{ needs.write.outputs.draft_json_b64 }}
-    steps:
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-      - name: Fact-check article
-        run: |
-          # For simplicity, we'll pass through the draft as final version.
-          # A real implementation would call Tavily and then Gemini again.
-          FINAL_JSON=$(echo "$DRAFT_JSON_B64" | base64 -d)
-          echo "Final JSON content: $FINAL_JSON"
-          mkdir -p .note-artifacts
-          echo "$FINAL_JSON" > .note-artifacts/final.json
-      - name: Collect final
-        id: collect
-        run: |
-          json_content=$(cat .note-artifacts/final.json)
+          JSON_CONTENT=$(cat final.json)
+          # Multiline strings in outputs require a specific format
           echo "final_json<<EOF" >> $GITHUB_OUTPUT
-          echo "$json_content" >> $GITHUB_OUTPUT
+          echo "$JSON_CONTENT" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
   
   post:
     name: Post to note.com (Playwright)
-    needs: factcheck
+    needs: write # Changed from factcheck
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
       STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      FINAL_JSON_STRING: ${{ needs.factcheck.outputs.final_json }}
+      FINAL_JSON_STRING: ${{ needs.write.outputs.final_json }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -205,58 +179,62 @@ jobs:
           import fs from 'fs';
           
           (async () => {
-            const finalJson = JSON.parse(process.env.FINAL_JSON_STRING || '{}');
-            const { title, draftBody, tags } = finalJson;
-
-            if (!title || !draftBody) {
-              console.error('Error: title or draftBody is missing from the final JSON.');
-              process.exit(1);
-            }
-
-            const isPublic = process.env.IS_PUBLIC === 'true';
-            
-            // Write storage state to a temporary file
-            const statePath = 'state.json';
-            fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
-
-            const browser = await chromium.launch({ headless: true });
-            const context = await browser.newContext({ storageState: statePath });
-            const page = await context.newPage();
-            
             try {
-              await page.goto('https://editor.note.com/new', { waitUntil: 'networkidle' });
+              const finalJsonString = process.env.FINAL_JSON_STRING;
+              if (!finalJsonString || finalJsonString === 'null') {
+                console.error('Error: FINAL_JSON_STRING is empty or null.');
+                process.exit(1);
+              }
+              const finalJson = JSON.parse(finalJsonString);
+              const { title, draftBody } = finalJson;
+
+              if (!title || !draftBody) {
+                console.error('Error: title or draftBody is missing from the final JSON.');
+                process.exit(1);
+              }
+
+              const isPublic = process.env.IS_PUBLIC === 'true';
+              const statePath = 'state.json';
+              fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
+
+              const browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext({ storageState: statePath });
+              const page = await context.newPage();
+              
+              await page.goto('https://editor.note.com/new', { waitUntil: 'networkidle', timeout: 60000 });
               
               const titleSelector = 'textarea[placeholder*="タイトル"]';
               await page.waitForSelector(titleSelector, { timeout: 60000 });
               await page.fill(titleSelector, title);
               
               const bodySelector = 'div[contenteditable="true"]';
-              await page.waitForSelector(bodySelector);
+              await page.waitForSelector(bodySelector, { timeout: 60000 });
               await page.click(bodySelector);
               await page.keyboard.type(draftBody);
               
               console.log('Title and body have been filled.');
 
               if (isPublic) {
-                // Simplified public post logic
-                await page.click('button:has-text("公開する")');
+                await page.click('button:has-text("公開に進む")');
                 await page.waitForTimeout(2000);
-                // Tag logic could be added here
                 await page.click('div[role="dialog"] button:has-text("投稿")');
               } else {
                 await page.click('button:has-text("下書き保存")');
               }
               
-              await page.waitForTimeout(5000); // Wait for save/publish action to complete
+              await page.waitForTimeout(5000);
               console.log(`Article "${title}" has been successfully processed.`);
-              
+              await page.screenshot({ path: 'success_screenshot.png' });
+
             } catch (error) {
               console.error("An error occurred during Playwright execution:", error);
-              await page.screenshot({ path: 'error_screenshot.png' });
-              console.log("Screenshot saved as error_screenshot.png");
               process.exit(1);
-            } finally {
-              await browser.close();
             }
           })();
           EOF
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: note-screenshot
+          path: "*.png"
