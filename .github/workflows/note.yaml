@@ -83,18 +83,8 @@ jobs:
           )
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
-          echo "=== API Response ==="
-          echo "$API_RESPONSE" | jq '.'
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          echo "=== Extracted JSON ==="
-          echo "$FINAL_JSON"
-          if [ -z "$FINAL_JSON" ] || [ "$FINAL_JSON" = "null" ]; then
-          echo "ERROR: Failed to extract JSON from API response"
-          exit 1
-          fi
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
-          echo "=== Base64 length ==="
-          echo "${#FINAL_JSON_B64}"
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
@@ -118,15 +108,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Decode Final JSON and Post
         run: |
-          echo "=== Received Base64 length ==="
-          echo "${#FINAL_JSON_B64}"
-          if [ -z "$FINAL_JSON_B64" ]; then
-          echo "ERROR: FINAL_JSON_B64 is empty"
-          exit 1
-          fi
           echo "${FINAL_JSON_B64}" | base64 -d > final.json
-          echo "=== Decoded JSON ==="
-          cat final.json
           node - <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
