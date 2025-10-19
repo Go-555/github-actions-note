@@ -48,170 +48,151 @@ env:
   TZ: Asia/Tokyo
 
 jobs:
-  research:
-    name: Research
+  research_and_write:
+    name: 調査と執筆
     runs-on: ubuntu-latest
+    outputs:
+      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
-    outputs:
-      research_b64: ${{ steps.collect.outputs.research_b64 }}
-    steps:
-      - uses: actions/checkout@v4
-      
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      
-      - name: Install Dependencies
-        run: |
-          npm init -y
-          npm i @google/generative-ai
-      
-      - name: Research with Gemini
-        run: |
-          cat > research.mjs << 'ENDOFSCRIPT'
-          import { GoogleGenerativeAI } from '@google/generative-ai';
-          import fs from 'fs';
-          
-          const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
-          const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
-          
-          async function main() {
-            const prompt = `テーマ「${process.env.THEME}」、ターゲット「${process.env.TARGET}」について、日本語で簡潔なリサーチレポートを書いてください。`;
-            const result = await model.generateContent(prompt);
-            fs.mkdirSync('.note-artifacts', { recursive: true });
-            fs.writeFileSync('.note-artifacts/research.md', result.response.text());
-          }
-          
-          main().catch(console.error);
-          ENDOFSCRIPT
-          node research.mjs
-      
-      - name: Collect research
-        id: collect
-        run: |
-          b64=$(base64 -w 0 .note-artifacts/research.md 2>/dev/null || base64 .note-artifacts/research.md)
-          echo "research_b64=${b64}" >> $GITHUB_OUTPUT
-
-  write:
-    name: Write
-    needs: research
-    runs-on: ubuntu-latest
-    env:
-      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-      THEME: ${{ github.event.inputs.theme }}
-      TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
-      RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
-    outputs:
-      draft_json_b64: ${{ steps.collect.outputs.draft_json_b64 }}
     steps:
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      
       - name: Install Dependencies
-        run: |
-          npm init -y
-          npm i @google/generative-ai
-      
-      - name: Generate draft
-        run: |
-          mkdir -p .note-artifacts
-          echo "$RESEARCH_B64" | base64 -d > .note-artifacts/research.md 2>/dev/null || echo "$RESEARCH_B64" | base64 --decode > .note-artifacts/research.md
-          cat > write.mjs << 'ENDOFSCRIPT'
-          import { GoogleGenerativeAI } from '@google/generative-ai';
-          import fs from 'fs';
-          
-          const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY);
-          const model = genAI.getGenerativeModel({ 
-            model: "gemini-1.5-flash",
-            generationConfig: { responseMimeType: "application/json" }
-          });
-          
-          async function main() {
-            const research = fs.readFileSync('.note-artifacts/research.md', 'utf8');
-            const prompt = `以下のリサーチに基づき、note.com向けの記事を生成してください。出力はJSON形式: {"title":"タイトル", "draftBody":"本文", "tags":["タグ"]}\n\nリサーチ: ${research}`;
-            const result = await model.generateContent(prompt);
-            const json = JSON.parse(result.response.text());
-            fs.writeFileSync('.note-artifacts/draft.json', JSON.stringify(json));
-          }
-          
-          main().catch(console.error);
-          ENDOFSCRIPT
-          node write.mjs
-      
-      - name: Collect draft
+        run: sudo apt-get update && sudo apt-get install -y jq curl
+      - name: Generate Article
         id: collect
         run: |
-          b64=$(base64 -w 0 .note-artifacts/draft.json 2>/dev/null || base64 .note-artifacts/draft.json)
-          echo "draft_json_b64=${b64}" >> $GITHUB_OUTPUT
+          # Step 1: Research with Tavily
+          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
+          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
+
+          # Step 2: Write with Gemini
+          PROMPT_TEXT=$(cat <<EOF
+          あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
+          あなたの応答は、必ず下記のJSON形式のコードブロックのみでなければなりません。説明や前置きは一切不要です。
+          \`\`\`json
+          {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
+          \`\`\`
+          ---
+          テーマ: ${THEME}
+          想定読者: ${TARGET}
+          記事で伝えたいこと: ${MESSAGE}
+          読者に取ってほしい行動: ${CTA}
+          参考情報: ${RESEARCH_CONTEXT}
+          EOF
+          )
+          
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}]}')
+          API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
+          
+          if echo "$API_RESPONSE" | jq -e '.error' > /dev/null; then
+            echo "::error::Gemini API returned an error:"
+            echo "$API_RESPONSE" | jq '.'
+            exit 1
+          fi
+          
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' | sed -n '/```json/,/```/p' | sed '1d;$d')
+          
+          FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
+          echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
-    name: Post to note.com
-    needs: write
+    name: note.comに投稿する
+    needs: research_and_write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
-      STATE_JSON: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      DRAFT_JSON_B64: ${{ needs.write.outputs.draft_json_b64 }}
+      STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
+      FINAL_JSON_B64: ${{ needs.research_and_write.outputs.final_json_b64 }}
     steps:
-      - uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: '20'
-      
       - name: Install Playwright
         run: |
           npm init -y
           npm i playwright
           npx playwright install --with-deps chromium
-      
-      - name: Decode Draft
+      - name: Decode Final JSON and Post
         run: |
-          echo "$DRAFT_JSON_B64" | base64 -d > draft.json 2>/dev/null || echo "$DRAFT_JSON_B64" | base64 --decode > draft.json
-          echo "$STATE_JSON" > state.json
-      
-      - name: Post to note
-        run: |
-          cat > post.mjs << 'ENDOFSCRIPT'
+          echo "${FINAL_JSON_B64}" | base64 -d > final.json
+          node - <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
           
           (async () => {
             let browser;
             try {
-              const draft = JSON.parse(fs.readFileSync('draft.json', 'utf8'));
-              console.log('Draft loaded:', draft.title);
-              
-              browser = await chromium.launch({ 
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox']
-              });
-              
-              const context = await browser.newContext({ 
-                storageState: 'state.json',
-                viewport: { width: 1280, height: 720 }
-              });
-              
+              const finalJsonString = fs.readFileSync('final.json', 'utf-8');
+              if (!finalJsonString || finalJsonString.trim() === '') {
+                console.error('Error: Decoded final.json is empty.');
+                process.exit(1);
+              }
+              const finalJson = JSON.parse(finalJsonString);
+              const { title, draftBody } = finalJson;
+
+              if (!title || !draftBody) {
+                console.error('Error: title or draftBody is missing from the final JSON.');
+                process.exit(1);
+              }
+
+              const isPublic = process.env.IS_PUBLIC === 'true';
+              const statePath = 'state.json';
+              fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
+
+              browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext({ storageState: statePath });
               const page = await context.newPage();
-              page.on('console', msg => console.log('PAGE LOG:', msg.text()));
               
-              console.log('Navigating to note.com editor...');
-              await page.goto('https://note.com/new/n', { 
-                waitUntil: 'networkidle', 
-                timeout: 60000 
-              });
+              await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
               
-              console.log('Current URL:', page.url());
+              const titleSelector = 'textarea[aria-label="タイトル"]';
+              await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
+              await page.fill(titleSelector, title);
               
-              console.log('Filling title...');
-              await page.locator('textarea').first().fill(draft.title);
+              const bodySelector = 'div.o-editor_note__body';
+              await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
+              await page.click(bodySelector);
+              await page.keyboard.type(draftBody);
               
-              console.log('Filling body...');
-              await page.waitForTimeout(1000);
-              await page.keyboard.press('Tab');
+              console.log('Title and body have been filled.');
+
+              if (isPublic) {
+                const publishButton = page.locator('button', { hasText: /^公開設定$/ }).or(page.locator('button', { hasText: /^公開する$/ }));
+                await publishButton.click();
+                
+                const confirmButton = page.locator('div[role="dialog"] button', { hasText: /^投稿する$/ });
+                await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
+                await confirmButton.click();
+              } else {
+                const draftButton = page.locator('button[data-name="save-button"]');
+                await draftButton.click();
+              }
+              
+              await page.waitForTimeout(7000);
+              console.log(`Article "${title}" has been successfully processed.`);
+              await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
+
+            } catch (error) {
+              console.error("An error occurred during Playwright execution:", error);
+              process.exit(1);
+            } finally {
+               if (browser) {
+                 await browser.close();
+               }
+            }
+          })();
+          EOF
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: note-screenshot
+          path: "*.png"
