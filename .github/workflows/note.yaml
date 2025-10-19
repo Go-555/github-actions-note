@@ -48,53 +48,31 @@ env:
   TZ: Asia/Tokyo
 
 jobs:
-  research:
-    name: 調査
-    runs-on: ubuntu-latest
-    outputs:
-      research_b64: ${{ steps.collect.outputs.research_b64 }}
-    env:
-      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-      THEME: ${{ github.event.inputs.theme }}
-    steps:
-      - name: Install Dependencies
-        run: sudo apt-get update && sudo apt-get install -y jq curl
-      - name: Research Article
-        id: collect
-        run: |
-          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
-          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
-          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
-          
-          B64_CONTEXT=$(echo -n "$RESEARCH_CONTEXT" | base64 -w 0)
-          echo "research_b64=${B64_CONTEXT}" >> $GITHUB_OUTPUT
-
-  write:
-    name: 執筆
-    needs: research
+  research_and_write:
+    name: 調査と執筆
     runs-on: ubuntu-latest
     outputs:
       final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
-      RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
     steps:
       - name: Install Dependencies
         run: sudo apt-get update && sudo apt-get install -y jq curl
       - name: Generate Article
         id: collect
         run: |
-          RESEARCH_CONTEXT=$(echo "${RESEARCH_B64}" | base64 -d)
-          PROMPT_TEXT=$(cat <<EOF
+          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
+          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
+          PROMPT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
-          あなたの応答は、必ず下記のJSON形式のコードブロックのみでなければなりません。説明や前置きは一切不要です。
-          \`\`\`json
+          出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
           {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
-          \`\`\`
           ---
           テーマ: ${THEME}
           想定読者: ${TARGET}
@@ -103,30 +81,21 @@ jobs:
           参考情報: ${RESEARCH_CONTEXT}
           EOF
           )
-          
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
-          
-          if echo "$API_RESPONSE" | jq -e '.error' > /dev/null; then
-            echo "::error::Gemini API returned an error:"
-            echo "$API_RESPONSE" | jq '.'
-            exit 1
-          fi
-          
-          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' | sed -n '/```json/,/```/p' | sed '1d;$d' || echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
     name: note.comに投稿する
-    needs: write
+    needs: research_and_write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
       STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      FINAL_JSON_B64: ${{ needs.write.outputs.final_json_b64 }}
+      FINAL_JSON_B64: ${{ needs.research_and_write.outputs.final_json_b64 }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -168,12 +137,15 @@ jobs:
               const context = await browser.newContext({ storageState: statePath });
               const page = await context.newPage();
               
+              console.log('Navigating to note.com...');
               await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
               
+              console.log('Waiting for title input...');
               const titleSelector = 'textarea[aria-label="タイトル"]';
               await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
               await page.fill(titleSelector, title);
               
+              console.log('Waiting for body input...');
               const bodySelector = 'div.o-editor_note__body';
               await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
               await page.click(bodySelector);
@@ -182,10 +154,10 @@ jobs:
               console.log('Title and body have been filled.');
 
               if (isPublic) {
-                const publishButton = page.locator('button', { hasText: /^公開設定$/ }).or(page.locator('button', { hasText: /^公開する$/ }));
+                const publishButton = page.locator('button:has-text("公開する")').or(page.locator('button:has-text("公開設定")'));
                 await publishButton.click();
                 
-                const confirmButton = page.locator('div[role="dialog"] button', { hasText: /^投稿する$/ });
+                const confirmButton = page.locator('div[role="dialog"] button:has-text("投稿")');
                 await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
                 await confirmButton.click();
               } else {
@@ -193,7 +165,7 @@ jobs:
                 await draftButton.click();
               }
               
-              await page.waitForTimeout(7000);
+              await page.waitForTimeout(7000); // Wait for save/publish action to complete
               console.log(`Article "${title}" has been successfully processed.`);
               await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
 
