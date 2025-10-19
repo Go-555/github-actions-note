@@ -54,7 +54,6 @@ jobs:
     outputs:
       research_b64: ${{ steps.collect.outputs.research_b64 }}
     env:
-      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
     steps:
@@ -67,7 +66,150 @@ jobs:
           TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
           RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
           
-          echo "RESEARCH_CONTEXT_B64=$(echo -n "$RESEARCH_CONTEXT" | base64 -w 0)" >> $GITHUB_OUTPUT
-      - name: Set research_b64 output
-        id: set_output
-        run: echo "research_b64=${{ steps.collect.outputs.RESEARCH_CONTEXT_B64 }}" >> $GITHUB_OUTPUT
+          B64_CONTEXT=$(echo -n "$RESEARCH_CONTEXT" | base64 -w 0)
+          echo "research_b64=${B64_CONTEXT}" >> $GITHUB_OUTPUT
+
+  write:
+    name: 執筆
+    needs: research
+    runs-on: ubuntu-latest
+    outputs:
+      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
+    env:
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      THEME: ${{ github.event.inputs.theme }}
+      TARGET: ${{ github.event.inputs.target }}
+      MESSAGE: ${{ github.event.inputs.message }}
+      CTA: ${{ github.event.inputs.cta }}
+      RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
+    steps:
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl
+      - name: Generate Article
+        id: collect
+        run: |
+          RESEARCH_CONTEXT=$(echo "${RESEARCH_B64}" | base64 -d)
+          PROMPT_TEXT=$(cat <<EOF
+          あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
+          あなたの応答は、必ず下記のJSON形式のコードブロックのみでなければなりません。説明や前置きは一切不要です。
+          \`\`\`json
+          {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
+          \`\`\`
+          ---
+          テーマ: ${THEME}
+          想定読者: ${TARGET}
+          記事で伝えたいこと: ${MESSAGE}
+          読者に取ってほしい行動: ${CTA}
+          参考情報: ${RESEARCH_CONTEXT}
+          EOF
+          )
+          
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
+          API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
+          
+          if echo "$API_RESPONSE" | jq -e '.error' > /dev/null; then
+            echo "::error::Gemini API returned an error:"
+            echo "$API_RESPONSE" | jq '.'
+            exit 1
+          fi
+          
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' | sed -n '/```json/,/```/p' | sed '1d;$d' || echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
+          
+          FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
+          echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
+
+  post:
+    name: note.comに投稿する
+    needs: write
+    if: ${{ github.event.inputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      IS_PUBLIC: ${{ github.event.inputs.is_public }}
+      STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
+      FINAL_JSON_B64: ${{ needs.write.outputs.final_json_b64 }}
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install Playwright
+        run: |
+          npm init -y
+          npm i playwright
+          npx playwright install --with-deps chromium
+      - name: Decode Final JSON and Post
+        run: |
+          echo "${FINAL_JSON_B64}" | base64 -d > final.json
+          node - <<'EOF'
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+          
+          (async () => {
+            let browser;
+            try {
+              const finalJsonString = fs.readFileSync('final.json', 'utf-8');
+              if (!finalJsonString || finalJsonString.trim() === '') {
+                console.error('Error: Decoded final.json is empty.');
+                process.exit(1);
+              }
+              const finalJson = JSON.parse(finalJsonString);
+              const { title, draftBody } = finalJson;
+
+              if (!title || !draftBody) {
+                console.error('Error: title or draftBody is missing from the final JSON.');
+                process.exit(1);
+              }
+
+              const isPublic = process.env.IS_PUBLIC === 'true';
+              const statePath = 'state.json';
+              fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
+
+              browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext({ storageState: statePath });
+              const page = await context.newPage();
+              
+              await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
+              
+              const titleSelector = 'textarea[aria-label="タイトル"]';
+              await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
+              await page.fill(titleSelector, title);
+              
+              const bodySelector = 'div.o-editor_note__body';
+              await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
+              await page.click(bodySelector);
+              await page.keyboard.type(draftBody);
+              
+              console.log('Title and body have been filled.');
+
+              if (isPublic) {
+                const publishButton = page.locator('button', { hasText: /^公開設定$/ }).or(page.locator('button', { hasText: /^公開する$/ }));
+                await publishButton.click();
+                
+                const confirmButton = page.locator('div[role="dialog"] button', { hasText: /^投稿する$/ });
+                await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
+                await confirmButton.click();
+              } else {
+                const draftButton = page.locator('button[data-name="save-button"]');
+                await draftButton.click();
+              }
+              
+              await page.waitForTimeout(7000);
+              console.log(`Article "${title}" has been successfully processed.`);
+              await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
+
+            } catch (error) {
+              console.error("An error occurred during Playwright execution:", error);
+              process.exit(1);
+            } finally {
+               if (browser) {
+                 await browser.close();
+               }
+            }
+          })();
+          EOF
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: note-screenshot
+          path: "*.png"
