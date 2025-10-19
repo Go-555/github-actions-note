@@ -48,30 +48,50 @@ env:
   TZ: Asia/Tokyo
 
 jobs:
-  research_and_write:
-    name: 調査と執筆
+  research:
+    name: 調査
     runs-on: ubuntu-latest
     outputs:
-      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
+      research_b64: ${{ steps.collect.outputs.research_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
+    steps:
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl
+      - name: Research Article
+        id: collect
+        run: |
+          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
+          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
+          
+          echo -n "$RESEARCH_CONTEXT" > research.txt
+          b64=$(base64 -w 0 research.txt)
+          echo "research_b64=${b64}" >> $GITHUB_OUTPUT
+
+  write:
+    name: 執筆
+    needs: research
+    runs-on: ubuntu-latest
+    outputs:
+      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
+    env:
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      THEME: ${{ github.event.inputs.theme }}
+      TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
+      RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
     steps:
       - name: Install Dependencies
         run: sudo apt-get update && sudo apt-get install -y jq curl
       - name: Generate Article
         id: collect
         run: |
-          # Step 1: Research with Tavily
-          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
-          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
-          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
-
-          # Step 2: Write with Gemini
+          RESEARCH_CONTEXT=$(echo "${RESEARCH_B64}" | base64 -d)
           PROMPT_TEXT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
           あなたの応答は、必ず下記のJSON形式のコードブロックのみでなければなりません。説明や前置きは一切不要です。
@@ -87,7 +107,7 @@ jobs:
           EOF
           )
           
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}]}')
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           
           if echo "$API_RESPONSE" | jq -e '.error' > /dev/null; then
@@ -96,20 +116,20 @@ jobs:
             exit 1
           fi
           
-          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' | sed -n '/```json/,/```/p' | sed '1d;$d')
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
     name: note.comに投稿する
-    needs: research_and_write
+    needs: write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
       STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      FINAL_JSON_B64: ${{ needs.research_and_write.outputs.final_json_b64 }}
+      FINAL_JSON_B64: ${{ needs.write.outputs.final_json_b64 }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
