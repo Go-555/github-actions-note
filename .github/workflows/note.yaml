@@ -182,12 +182,56 @@ jobs:
           (async () => {
             let browser;
             try {
-              const finalJsonString = fs.readFileSync('final.json', 'utf-8');
+              let finalJsonString = fs.readFileSync('final.json', 'utf-8');
               if (!finalJsonString || finalJsonString.trim() === '') {
                 console.error('Error: Decoded final.json is empty.');
                 process.exit(1);
               }
-              const finalJson = JSON.parse(finalJsonString);
+              
+              // Sanitize: Remove markdown code block markers
+              // Handle ```json\n{...}\n``` or ```\n{...}\n``` or single backticks
+              const rawContent = finalJsonString;
+              finalJsonString = finalJsonString.trim();
+              
+              // Remove markdown code blocks (```json...``` or ```...```)
+              if (finalJsonString.startsWith('```')) {
+                const lines = finalJsonString.split('\n');
+                // Remove first line (```json or ```)
+                lines.shift();
+                // Remove last line if it's ```
+                if (lines[lines.length - 1].trim() === '```') {
+                  lines.pop();
+                }
+                finalJsonString = lines.join('\n').trim();
+              }
+              
+              // Remove single backticks wrapping if present
+              if (finalJsonString.startsWith('`') && finalJsonString.endsWith('`')) {
+                finalJsonString = finalJsonString.slice(1, -1).trim();
+              }
+              
+              // Save sanitized content for debugging
+              fs.writeFileSync('final.json.cleaned', finalJsonString);
+              
+              let finalJson;
+              try {
+                finalJson = JSON.parse(finalJsonString);
+              } catch (parseError) {
+                console.error('Error: Failed to parse JSON after sanitization.');
+                console.error('Parse error:', parseError.message);
+                console.error('--- Raw content (first 500 chars) ---');
+                console.error(rawContent.substring(0, 500));
+                console.error('--- Sanitized content (first 500 chars) ---');
+                console.error(finalJsonString.substring(0, 500));
+                // Save debug info to file
+                fs.writeFileSync('final.json.decode_error.txt', 
+                  `Parse Error: ${parseError.message}\n\n` +
+                  `Raw Content:\n${rawContent}\n\n` +
+                  `Sanitized Content:\n${finalJsonString}`
+                );
+                process.exit(1);
+              }
+              
               const { title, draftBody } = finalJson;
 
               if (!title || !draftBody) {
@@ -251,3 +295,12 @@ jobs:
         with:
           name: note-screenshot
           path: "*.png"
+      - name: Upload debug files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: json-debug-files
+          path: |
+            final.json
+            final.json.cleaned
+            final.json.decode_error.txt
