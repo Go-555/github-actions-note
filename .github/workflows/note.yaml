@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       target:
-        description: '想定読者（ペルソナ）'
+        description: '想定読者(ペルソナ)'
         required: true
         type: string
       message:
@@ -16,11 +16,11 @@ on:
         required: true
         type: string
       cta:
-        description: '読後のアクション（CTA）'
+        description: '読後のアクション(CTA)'
         required: true
         type: string
       tags:
-        description: 'カンマ区切りタグ（任意）'
+        description: 'カンマ区切りタグ(任意)'
         required: false
         default: ''
         type: string
@@ -33,7 +33,7 @@ on:
           - 'true'
           - 'false'
       dry_run:
-        description: '投稿をスキップ（生成のみ）'
+        description: '投稿をスキップ(生成のみ)'
         required: true
         default: 'false'
         type: choice
@@ -48,67 +48,215 @@ env:
   TZ: Asia/Tokyo
 
 jobs:
-  research_and_write:
-    name: 調査と執筆
+  research:
+    name: リサーチ
     runs-on: ubuntu-latest
     outputs:
-      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
+      research_context: ${{ steps.research.outputs.research_context }}
+    env:
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+      THEME: ${{ github.event.inputs.theme }}
+    steps:
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl
+
+      - name: Tavily Research
+        id: research
+        run: |
+          echo "Starting research for theme: ${THEME}"
+          
+          # Tavily API呼び出し
+          SEARCH_PAYLOAD=$(jq -n \
+            --arg key "$TAVILY_API_KEY" \
+            --arg query "$THEME" \
+            '{
+              api_key: $key,
+              query: $query,
+              search_depth: "basic",
+              max_results: 5,
+              include_answer: true
+            }')
+          
+          TAVILY_RESPONSE=$(curl -s -X POST \
+            -H "Content-Type: application/json" \
+            -d "$SEARCH_PAYLOAD" \
+            https://api.tavily.com/search)
+          
+          echo "Tavily Response:"
+          echo "$TAVILY_RESPONSE" | jq '.'
+          
+          # リサーチコンテキストを抽出・整形
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '
+            if .results then
+              .results[] | "- \(.title)\n  \(.content)\n  URL: \(.url)"
+            else
+              "No research results available"
+            end' | head -c 3000)
+          
+          # Base64エンコード(改行対策)
+          RESEARCH_CONTEXT_B64=$(echo -n "$RESEARCH_CONTEXT" | base64 -w 0)
+          echo "research_context=${RESEARCH_CONTEXT_B64}" >> $GITHUB_OUTPUT
+          
+          echo "Research completed successfully"
+
+  write:
+    name: 執筆
+    needs: research
+    runs-on: ubuntu-latest
+    outputs:
+      article_json_b64: ${{ steps.write.outputs.article_json_b64 }}
     env:
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
-      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
+      TAGS: ${{ github.event.inputs.tags }}
     steps:
       - name: Install Dependencies
         run: sudo apt-get update && sudo apt-get install -y jq curl
-      - name: Generate Article
-        id: collect
+
+      - name: Generate Article with Gemini
+        id: write
         run: |
-          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
-          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
-          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
+          echo "Starting article generation..."
+          
+          # リサーチコンテキストをデコード
+          RESEARCH_CONTEXT=$(echo "${{ needs.research.outputs.research_context }}" | base64 -d)
+          
+          echo "Research Context:"
+          echo "$RESEARCH_CONTEXT"
+          
+          # タグを配列に変換
+          if [ -n "$TAGS" ]; then
+            TAGS_ARRAY=$(echo "$TAGS" | jq -R 'split(",") | map(gsub("^\\s+|\\s+$"; ""))')
+          else
+            TAGS_ARRAY='[]'
+          fi
+          
+          # プロンプト作成
           PROMPT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
-          出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
-          {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
+
+          【重要】出力は必ず以下のJSON形式のみで返してください。他のテキストや説明は一切含めないでください。
+
+          {
+            "title": "記事のタイトル",
+            "draftBody": "記事の本文(2000文字以上)",
+            "tags": ["タグ1", "タグ2", "タグ3"]
+          }
+
           ---
+          【記事の要件】
           テーマ: ${THEME}
           想定読者: ${TARGET}
-          記事で伝えたいこと: ${MESSAGE}
+          伝えたいメッセージ: ${MESSAGE}
           読者に取ってほしい行動: ${CTA}
-          参考情報: ${RESEARCH_CONTEXT}
+          
+          【リサーチ情報】
+          ${RESEARCH_CONTEXT}
+          
+          【記事の構成】
+          1. 読者の悩みに共感する導入
+          2. 具体例やデータを交えた本論
+          3. 実践的なアドバイス
+          4. CTAを含む締めくくり
+          
+          【注意事項】
+          - 本文は2000文字以上で詳しく書いてください
+          - 見出しや改行を適切に使用してください
+          - リサーチ情報を活用してください
+          - 出力はJSON形式のみです
           EOF
           )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
-          API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
-          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
-          echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
+          
+          # Gemini API呼び出し
+          JSON_PAYLOAD=$(jq -n \
+            --arg prompt "$PROMPT" \
+            '{
+              contents: [{
+                parts: [{text: $prompt}]
+              }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.7,
+                maxOutputTokens: 8192
+              }
+            }')
+          
+          API_RESPONSE=$(curl -s -X POST \
+            -H "Content-Type: application/json" \
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent?key=${GOOGLE_API_KEY}" \
+            -d "$JSON_PAYLOAD")
+          
+          echo "Gemini API Response:"
+          echo "$API_RESPONSE" | jq '.'
+          
+          # JSONを抽出
+          ARTICLE_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text // empty')
+          
+          if [ -z "$ARTICLE_JSON" ]; then
+            echo "Error: Failed to get valid response from Gemini API"
+            echo "Full response: $API_RESPONSE"
+            exit 1
+          fi
+          
+          # JSONの妥当性チェック
+          echo "$ARTICLE_JSON" | jq . > /dev/null 2>&1
+          if [ $? -ne 0 ]; then
+            echo "Error: Invalid JSON returned from Gemini"
+            echo "Response: $ARTICLE_JSON"
+            exit 1
+          fi
+          
+          # titleとdraftBodyの存在チェック
+          TITLE=$(echo "$ARTICLE_JSON" | jq -r '.title // empty')
+          DRAFT_BODY=$(echo "$ARTICLE_JSON" | jq -r '.draftBody // empty')
+          
+          if [ -z "$TITLE" ] || [ -z "$DRAFT_BODY" ]; then
+            echo "Error: title or draftBody is missing"
+            echo "Article JSON: $ARTICLE_JSON"
+            exit 1
+          fi
+          
+          echo "Article generated successfully"
+          echo "Title: $TITLE"
+          echo "Body length: ${#DRAFT_BODY} characters"
+          
+          # Base64エンコード
+          ARTICLE_JSON_B64=$(echo -n "$ARTICLE_JSON" | base64 -w 0)
+          echo "article_json_b64=${ARTICLE_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
-    name: note.comに投稿する
-    needs: research_and_write
+    name: note.comに投稿
+    needs: write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
       STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      FINAL_JSON_B64: ${{ needs.research_and_write.outputs.final_json_b64 }}
+      ARTICLE_JSON_B64: ${{ needs.write.outputs.article_json_b64 }}
     steps:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+
       - name: Install Playwright
         run: |
           npm init -y
           npm i playwright
           npx playwright install --with-deps chromium
-      - name: Decode Final JSON and Post
+
+      - name: Post to note.com
         run: |
-          echo "${FINAL_JSON_B64}" | base64 -d > final.json
+          # JSONをデコード
+          echo "${ARTICLE_JSON_B64}" | base64 -d > article.json
+          
+          echo "Article JSON content:"
+          cat article.json
+          
+          # Node.jsスクリプト実行
           node - <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
@@ -116,18 +264,24 @@ jobs:
           (async () => {
             let browser;
             try {
-              const finalJsonString = fs.readFileSync('final.json', 'utf-8');
-              if (!finalJsonString || finalJsonString.trim() === '') {
-                console.error('Error: Decoded final.json is empty.');
+              // 記事JSONを読み込み
+              const articleJsonString = fs.readFileSync('article.json', 'utf-8');
+              if (!articleJsonString || articleJsonString.trim() === '') {
+                console.error('Error: article.json is empty');
                 process.exit(1);
               }
-              const finalJson = JSON.parse(finalJsonString);
-              const { title, draftBody } = finalJson;
+              
+              const articleJson = JSON.parse(articleJsonString);
+              const { title, draftBody, tags } = articleJson;
 
               if (!title || !draftBody) {
-                console.error('Error: title or draftBody is missing from the final JSON.');
+                console.error('Error: title or draftBody is missing');
+                console.error('Article JSON:', articleJson);
                 process.exit(1);
               }
+
+              console.log(`Posting article: "${title}"`);
+              console.log(`Body length: ${draftBody.length} characters`);
 
               const isPublic = process.env.IS_PUBLIC === 'true';
               const statePath = 'state.json';
@@ -138,50 +292,73 @@ jobs:
               const page = await context.newPage();
               
               console.log('Navigating to note.com...');
-              await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
+              await page.goto('https://note.com/new/n', { 
+                waitUntil: 'domcontentloaded', 
+                timeout: 90000 
+              });
               
-              console.log('Waiting for title input...');
+              console.log('Filling title...');
               const titleSelector = 'textarea[aria-label="タイトル"]';
               await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
               await page.fill(titleSelector, title);
               
-              console.log('Waiting for body input...');
+              console.log('Filling body...');
               const bodySelector = 'div.o-editor_note__body';
               await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
               await page.click(bodySelector);
-              await page.keyboard.type(draftBody);
               
-              console.log('Title and body have been filled.');
+              // 大きなテキストを分割して入力
+              const chunkSize = 500;
+              for (let i = 0; i < draftBody.length; i += chunkSize) {
+                const chunk = draftBody.slice(i, i + chunkSize);
+                await page.keyboard.type(chunk, { delay: 10 });
+              }
+              
+              console.log('Content filled successfully');
+              await page.waitForTimeout(2000);
 
               if (isPublic) {
-                const publishButton = page.locator('button:has-text("公開する")').or(page.locator('button:has-text("公開設定")'));
+                console.log('Publishing article...');
+                const publishButton = page.locator('button:has-text("公開する")').or(
+                  page.locator('button:has-text("公開設定")')
+                );
                 await publishButton.click();
+                await page.waitForTimeout(2000);
                 
                 const confirmButton = page.locator('div[role="dialog"] button:has-text("投稿")');
                 await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
                 await confirmButton.click();
               } else {
+                console.log('Saving as draft...');
                 const draftButton = page.locator('button[data-name="save-button"]');
                 await draftButton.click();
               }
               
-              await page.waitForTimeout(7000); // Wait for save/publish action to complete
-              console.log(`Article "${title}" has been successfully processed.`);
+              await page.waitForTimeout(7000);
+              console.log(`Article "${title}" processed successfully!`);
+              
               await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
 
             } catch (error) {
-              console.error("An error occurred during Playwright execution:", error);
+              console.error("Error during Playwright execution:", error);
+              if (browser) {
+                const pages = await browser.contexts()[0]?.pages();
+                if (pages && pages[0]) {
+                  await pages[0].screenshot({ path: 'error_screenshot.png', fullPage: true });
+                }
+              }
               process.exit(1);
             } finally {
-               if (browser) {
-                 await browser.close();
-               }
+              if (browser) {
+                await browser.close();
+              }
             }
           })();
           EOF
-      - name: Upload screenshot
+
+      - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: note-screenshot
+          name: note-screenshots
           path: "*.png"
