@@ -66,10 +66,13 @@ jobs:
       - name: Generate Article
         id: collect
         run: |
+          # Step 1: Research with Tavily
           SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
           TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
           RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
-          PROMPT=$(cat <<EOF
+
+          # Step 2: Write with Gemini
+          PROMPT_TEXT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
           出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
           {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
@@ -81,8 +84,17 @@ jobs:
           参考情報: ${RESEARCH_CONTEXT}
           EOF
           )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
+          
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT_TEXT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
+          
+          # Error check
+          if echo "$API_RESPONSE" | jq -e '.error' > /dev/null; then
+            echo "::error::Gemini API returned an error:"
+            echo "$API_RESPONSE" | jq '.'
+            exit 1
+          fi
+          
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
@@ -137,15 +149,12 @@ jobs:
               const context = await browser.newContext({ storageState: statePath });
               const page = await context.newPage();
               
-              console.log('Navigating to note.com...');
               await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
               
-              console.log('Waiting for title input...');
               const titleSelector = 'textarea[aria-label="タイトル"]';
               await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
               await page.fill(titleSelector, title);
               
-              console.log('Waiting for body input...');
               const bodySelector = 'div.o-editor_note__body';
               await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
               await page.click(bodySelector);
@@ -154,10 +163,10 @@ jobs:
               console.log('Title and body have been filled.');
 
               if (isPublic) {
-                const publishButton = page.locator('button:has-text("公開する")').or(page.locator('button:has-text("公開設定")'));
+                const publishButton = page.locator('button', { hasText: /^公開設定$/ }).or(page.locator('button', { hasText: /^公開する$/ }));
                 await publishButton.click();
                 
-                const confirmButton = page.locator('div[role="dialog"] button:has-text("投稿")');
+                const confirmButton = page.locator('div[role="dialog"] button', { hasText: /^投稿する$/ });
                 await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
                 await confirmButton.click();
               } else {
@@ -165,7 +174,7 @@ jobs:
                 await draftButton.click();
               }
               
-              await page.waitForTimeout(7000); // Wait for save/publish action to complete
+              await page.waitForTimeout(7000);
               console.log(`Article "${title}" has been successfully processed.`);
               await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
 
