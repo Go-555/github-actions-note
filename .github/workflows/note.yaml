@@ -184,10 +184,24 @@ jobs:
               }
             }')
           
-          API_RESPONSE=$(curl -s -X POST \
-            -H "Content-Type: application/json" \
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-pro:generateContent?key=${GOOGLE_API_KEY}" \
-            -d "$JSON_PAYLOAD")
+          # 複数のモデル名を試行
+          API_RESPONSE=""
+          for MODEL in "gemini-1.5-pro-latest" "gemini-pro" "gemini-1.5-flash-latest"; do
+            echo "Trying model: $MODEL"
+            API_RESPONSE=$(curl -s -X POST \
+              -H "Content-Type: application/json" \
+              "https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${GOOGLE_API_KEY}" \
+              -d "$JSON_PAYLOAD")
+            
+            # エラーチェック
+            ERROR_CODE=$(echo "$API_RESPONSE" | jq -r '.error.code // empty')
+            if [ -z "$ERROR_CODE" ]; then
+              echo "Successfully used model: $MODEL"
+              break
+            else
+              echo "Model $MODEL failed with error code: $ERROR_CODE"
+            fi
+          done
           
           echo "Gemini API Response:"
           echo "$API_RESPONSE" | jq '.'
