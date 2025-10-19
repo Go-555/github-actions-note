@@ -54,7 +54,7 @@ jobs:
     outputs:
       final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
     env:
-      GOOGLE_API_key: ${{ secrets.GOOGLE_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
