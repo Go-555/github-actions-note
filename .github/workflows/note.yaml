@@ -83,10 +83,16 @@ jobs:
           )
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
+
+          # Log raw response for debugging
+          echo "Raw API response:"
+          echo "$API_RESPONSE" | jq
+
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
+
           if [[ -z "$FINAL_JSON" || "$FINAL_JSON" == "null" ]]; then
             echo "Error: FINAL_JSON is empty or null."
-            echo "$API_RESPONSE"
+            echo "Check API key and response format."
             exit 1
           fi
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
