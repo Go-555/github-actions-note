@@ -83,31 +83,18 @@ jobs:
           )
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
-          
-          # ===== ここから追加: デバッグログ =====
           echo "=== API Response ==="
           echo "$API_RESPONSE" | jq '.'
-          # ===== ここまで追加 =====
-          
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          
-          # ===== ここから追加: 抽出したJSONの確認 =====
           echo "=== Extracted JSON ==="
           echo "$FINAL_JSON"
-          
           if [ -z "$FINAL_JSON" ] || [ "$FINAL_JSON" = "null" ]; then
-            echo "ERROR: Failed to extract JSON from API response"
-            exit 1
+          echo "ERROR: Failed to extract JSON from API response"
+          exit 1
           fi
-          # ===== ここまで追加 =====
-          
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
-          
-          # ===== ここから追加: Base64の確認 =====
           echo "=== Base64 length ==="
           echo "${#FINAL_JSON_B64}"
-          # ===== ここまで追加 =====
-          
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
@@ -131,23 +118,15 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Decode Final JSON and Post
         run: |
-          # ===== ここから追加: デバッグログ =====
           echo "=== Received Base64 length ==="
           echo "${#FINAL_JSON_B64}"
-          
           if [ -z "$FINAL_JSON_B64" ]; then
-            echo "ERROR: FINAL_JSON_B64 is empty"
-            exit 1
+          echo "ERROR: FINAL_JSON_B64 is empty"
+          exit 1
           fi
-          # ===== ここまで追加 =====
-          
           echo "${FINAL_JSON_B64}" | base64 -d > final.json
-          
-          # ===== ここから追加: デコード結果の確認 =====
           echo "=== Decoded JSON ==="
           cat final.json
-          # ===== ここまで追加 =====
-          
           node - <<'EOF'
           import { chromium } from 'playwright';
           import fs from 'fs';
@@ -204,7 +183,7 @@ jobs:
                 await draftButton.click();
               }
               
-              await page.waitForTimeout(7000);
+              await page.waitForTimeout(7000); // Wait for save/publish action to complete
               console.log(`Article "${title}" has been successfully processed.`);
               await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
 
