@@ -84,6 +84,11 @@ jobs:
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
+          if [[ -z "$FINAL_JSON" || "$FINAL_JSON" == "null" ]]; then
+            echo "Error: FINAL_JSON is empty or null."
+            echo "$API_RESPONSE"
+            exit 1
+          fi
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
