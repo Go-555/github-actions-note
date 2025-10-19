@@ -49,7 +49,7 @@ env:
 
 jobs:
   research_and_write:
-    name: Research and Write
+    name: 調査と執筆
     runs-on: ubuntu-latest
     outputs:
       final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
@@ -66,17 +66,13 @@ jobs:
       - name: Generate Article
         id: collect
         run: |
-          # Step 1: Research with Tavily
           SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
           TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
           RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
-
-          # Step 2: Write with Gemini
           PROMPT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
           出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
           {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
-
           ---
           テーマ: ${THEME}
           想定読者: ${TARGET}
@@ -85,18 +81,14 @@ jobs:
           参考情報: ${RESEARCH_CONTEXT}
           EOF
           )
-          
           JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}], generationConfig: {responseMimeType: "application/json"}}')
           API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
-          
           FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
-          
-          # Encode the final JSON to Base64
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
-    name: Post to note.com
+    name: note.comに投稿する
     needs: research_and_write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
@@ -122,6 +114,7 @@ jobs:
           import fs from 'fs';
           
           (async () => {
+            let browser;
             try {
               const finalJsonString = fs.readFileSync('final.json', 'utf-8');
               if (!finalJsonString || finalJsonString.trim() === '') {
@@ -140,43 +133,47 @@ jobs:
               const statePath = 'state.json';
               fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
 
-              const browser = await chromium.launch({ headless: true });
+              browser = await chromium.launch({ headless: true });
               const context = await browser.newContext({ storageState: statePath });
               const page = await context.newPage();
               
-              await page.goto('https://editor.note.com/new', { waitUntil: 'networkidle', timeout: 90000 });
+              console.log('Navigating to note.com...');
+              await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
               
-              const titleSelector = 'textarea[placeholder*="タイトル"]';
-              await page.waitForSelector(titleSelector, { timeout: 60000 });
+              console.log('Waiting for title input...');
+              const titleSelector = 'textarea[aria-label="タイトル"]';
+              await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
               await page.fill(titleSelector, title);
               
-              const bodySelector = 'div[contenteditable="true"]';
-              await page.waitForSelector(bodySelector, { timeout: 60000 });
+              console.log('Waiting for body input...');
+              const bodySelector = 'div.o-editor_note__body';
+              await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
               await page.click(bodySelector);
               await page.keyboard.type(draftBody);
               
               console.log('Title and body have been filled.');
 
               if (isPublic) {
-                await page.click('button:has-text("公開に進む")');
-                await page.waitForSelector('div[role="dialog"] button:has-text("投稿")', { timeout: 10000 });
-                await page.click('div[role="dialog"] button:has-text("投稿")');
+                const publishButton = page.locator('button:has-text("公開する")').or(page.locator('button:has-text("公開設定")'));
+                await publishButton.click();
+                
+                const confirmButton = page.locator('div[role="dialog"] button:has-text("投稿")');
+                await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
+                await confirmButton.click();
               } else {
-                await page.click('button:has-text("下書き保存")');
+                const draftButton = page.locator('button[data-name="save-button"]');
+                await draftButton.click();
               }
               
-              await page.waitForTimeout(5000);
+              await page.waitForTimeout(7000); // Wait for save/publish action to complete
               console.log(`Article "${title}" has been successfully processed.`);
-              await page.screenshot({ path: 'success_screenshot.png' });
+              await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
 
             } catch (error) {
               console.error("An error occurred during Playwright execution:", error);
-              if (typeof page !== 'undefined') {
-                await page.screenshot({ path: 'error_screenshot.png' });
-              }
               process.exit(1);
             } finally {
-               if (typeof browser !== 'undefined') {
+               if (browser) {
                  await browser.close();
                }
             }
