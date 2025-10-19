@@ -48,640 +48,259 @@ env:
   TZ: Asia/Tokyo
 
 jobs:
-  research:
-    name: Research (CCSDK WebSearch/WebFetch)
+  research_and_write:
+    name: 調査と執筆
     runs-on: ubuntu-latest
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      THEME: ${{ github.event.inputs.theme }}
-      TARGET: ${{ github.event.inputs.target }}
     outputs:
-      research_b64: ${{ steps.collect.outputs.research_b64 }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install Claude Code SDK
-        run: |
-          npm init -y
-          npm i @anthropic-ai/claude-code
-
-      - name: Research with Claude Code SDK
-        run: |
-          cat > research.mjs <<'EOF'
-          import { query } from '@anthropic-ai/claude-code';
-          import fs from 'fs';
-          const theme = process.env.THEME || '';
-          const target = process.env.TARGET || '';
-          const today = new Date().toISOString().slice(0,10);
-          const artifactsDir = '.note-artifacts';
-          fs.mkdirSync(artifactsDir, { recursive: true });
-          const sys = [
-            'あなたは最新情報の収集と要約に特化した超一流のリサーチャーです。',
-            '事実ベース・一次情報優先・本文内にMarkdownリンクで出典を埋め込むこと。',
-            '十分な分量（目安: 2,000語以上）。各節で出典を本文に埋め込む。',
-            'WebSearch と WebFetch を必ず使用し、一次情報（公的機関・規格・論文・公式）を優先する。',
-          ].join('\n');
-          const userPrompt = `以下のテーマとターゲットに対する最終版のリサーチレポートを作成してください。\n【重要】途中経過や確認質問は一切せず、最終レポートのみを返してください。不明点がある場合は「前提と仮定」セクションで簡潔に仮定を明記してから続行してください。事実ベースで一次情報を最優先し、本文にMarkdownリンクで出典を埋め込んでください。\n---\nテーマ: ${theme}\nターゲット: ${target}\n現在日付: ${today}`;
-          const messages = [];
-          for await (const msg of query({
-            prompt: userPrompt,
-            options: {
-              customSystemPrompt: sys,
-              allowedTools: ['WebSearch','WebFetch'],
-              permissionMode: 'acceptEdits',
-            },
-          })) { messages.push(msg); }
-          const assistantTexts = messages.filter(m=>m.type==='assistant').map(m=>{
-            const c=m.message?.content; if(Array.isArray(c)){return c.filter(b=>b?.type==='text').map(b=>b.text).join('\n');} return '';
-          }).filter(Boolean).join('\n\n');
-          fs.writeFileSync(`${artifactsDir}/research.md`, assistantTexts || '');
-          try { fs.writeFileSync(`${artifactsDir}/research_trace.json`, JSON.stringify(messages, null, 2)); } catch {}
-          EOF
-          node research.mjs
-
-      - name: Collect research
-        id: collect
-        run: |
-          b64=$(base64 -w 0 .note-artifacts/research.md 2>/dev/null || base64 .note-artifacts/research.md)
-          echo "research_b64<<EOF" >> $GITHUB_OUTPUT
-          echo "$b64" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-      - name: Upload research artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: research-artifacts
-          path: |
-            .note-artifacts/research.md
-            .note-artifacts/research_trace.json
-
-  write:
-    name: Write (Claude Sonnet 4.0)
-    needs: research
-    runs-on: ubuntu-latest
+      final_json_b64: ${{ steps.collect.outputs.final_json_b64 }}
     env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
       THEME: ${{ github.event.inputs.theme }}
       TARGET: ${{ github.event.inputs.target }}
       MESSAGE: ${{ github.event.inputs.message }}
       CTA: ${{ github.event.inputs.cta }}
-      INPUT_TAGS: ${{ github.event.inputs.tags }}
-    outputs:
-      title: ${{ steps.collect.outputs.title }}
-      draft_json_b64: ${{ steps.collect.outputs.draft_json_b64 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install AI SDK
-        run: |
-          npm init -y
-          npm i ai @ai-sdk/anthropic
-
-      - name: Restore research
-        env:
-          RESEARCH_B64: ${{ needs.research.outputs.research_b64 }}
-        run: |
-          mkdir -p .note-artifacts
-          echo "$RESEARCH_B64" | base64 -d > .note-artifacts/research.md || echo "$RESEARCH_B64" | base64 --decode > .note-artifacts/research.md
-
-      - name: Generate draft (title/body/tags)
-        run: |
-          cat > write.mjs <<'EOF'
-          import { generateText } from 'ai';
-          import { anthropic } from '@ai-sdk/anthropic';
-          import fs from 'fs';
-          const theme=process.env.THEME||''; const target=process.env.TARGET||''; const message=process.env.MESSAGE||''; const cta=process.env.CTA||'';
-          const inputTags=(process.env.INPUT_TAGS||'').split(',').map(s=>s.trim()).filter(Boolean);
-          const researchReport=fs.readFileSync('.note-artifacts/research.md','utf8');
-          const modelName='claude-sonnet-4-5-20250929';
-          function extractJsonFlexible(raw){const t=(raw||'').trim().replace(/\u200B/g,'');try{return JSON.parse(t);}catch{}const m=t.match(/```[a-zA-Z]*\s*([\s\S]*?)\s*```/);if(m&&m[1]){try{return JSON.parse(m[1].trim());}catch{}}const f=t.indexOf('{'),l=t.lastIndexOf('}');if(f!==-1&&l!==-1&&l>f){const c=t.slice(f,l+1);try{return JSON.parse(c);}catch{}}return null;}
-          async function repairJson(raw){const sys='入力から {"title":string,"draftBody":string,"tags":string[]} のJSONのみ返答。';const {text}=await generateText({model:anthropic(modelName),system:sys,prompt:String(raw),temperature:0,maxTokens:8000});return extractJsonFlexible(text||'');}
-          function sanitizeTitle(t){
-            let s=String(t||'').trim();
-            // フェンスや見出し、引用符を除去
-            s=s.replace(/^```[a-zA-Z0-9_-]*\s*$/,'').replace(/^```$/,'');
-            s=s.replace(/^#+\s*/,'');
-            s=s.replace(/^"+|"+$/g,'').replace(/^'+|'+$/g,'');
-            s=s.replace(/^`+|`+$/g,'');
-            s=s.replace(/^json$/i,'').trim();
-            if(!s) s='タイトル（自動生成）';
-            return s;
-          }
-          function deriveTitleFromText(text){
-            const lines=(text||'').split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
-            const firstReal=lines.find(l=>!/^```/.test(l))||lines[0]||'';
-            return sanitizeTitle(firstReal);
-          }
-          const sysWrite='note.com向け長文記事の生成。JSON {title,draftBody,tags[]} で返答。draftBodyは6000〜9000文字を目安に十分な分量で、章ごとに小見出しと箇条書きを適切に含めること。';
-          const prompt=[`{テーマ}: ${theme}`,`{ペルソナ}: ${target}`,`{リサーチ内容}: ${researchReport}`,`{伝えたいこと}: ${message}`,`{読後のアクション}: ${cta}`].join('\n');
-          const {text}=await generateText({model:anthropic(modelName),system:sysWrite,prompt,temperature:0.7,maxTokens:30000});
-          let obj=extractJsonFlexible(text||'')||await repairJson(text||'');
-          let title, draftBody, tags; if(obj){title=sanitizeTitle(obj.title); draftBody=String(obj.draftBody||'').trim(); tags=Array.isArray(obj.tags)?obj.tags.map(String):[]}
-          if(!title||!draftBody){ title=deriveTitleFromText(text||''); const lines=(text||'').split(/\r?\n/); draftBody=lines.slice(1).join('\n').trim()||(text||''); tags=[]}
-          if(inputTags.length){tags=Array.from(new Set([...(tags||[]),...inputTags]));}
-          fs.writeFileSync('.note-artifacts/draft.json',JSON.stringify({title,draftBody,tags},null,2));
-          EOF
-          node write.mjs
-
-      - name: Collect draft
+      - name: Install Dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq curl
+      - name: Generate Article
         id: collect
         run: |
-          title=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.note-artifacts/draft.json','utf8')).title)")
-          b64=$(base64 -w 0 .note-artifacts/draft.json 2>/dev/null || base64 .note-artifacts/draft.json)
-          echo "title<<EOF" >> $GITHUB_OUTPUT
-          echo "$title" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-          echo "draft_json_b64<<EOF" >> $GITHUB_OUTPUT
-          echo "$b64" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-      - name: Upload draft artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: draft-artifact
-          path: .note-artifacts/draft.json
+          # TAVILY 検索
+          SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
+          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search || echo "")
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.' 2>/dev/null || echo "[]")
 
-  factcheck:
-    name: Fact-check (Tavily)
-    needs: write
-    runs-on: ubuntu-latest
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
-      TITLE: ${{ needs.write.outputs.title }}
-    outputs:
-      title: ${{ steps.collect.outputs.title }}
-      final_b64: ${{ steps.collect.outputs.final_b64 }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install AI SDK
-        run: |
-          npm init -y
-          npm i ai @ai-sdk/anthropic
-
-      - name: Restore draft json
-        env:
-          DRAFT_JSON_B64: ${{ needs.write.outputs.draft_json_b64 }}
-        run: |
-          mkdir -p .note-artifacts
-          echo "$DRAFT_JSON_B64" | base64 -d > .note-artifacts/draft.json || echo "$DRAFT_JSON_B64" | base64 --decode > .note-artifacts/draft.json
-
-      - name: Fact-check with Tavily
-        run: |
-          cat > factcheck.mjs <<'EOF'
-          import { generateText } from 'ai';
-          import { anthropic } from '@ai-sdk/anthropic';
-          import fs from 'fs';
-          const draft=JSON.parse(fs.readFileSync('.note-artifacts/draft.json','utf8'));
-          const modelName='claude-sonnet-4-5-20250929';
-          const TAVILY_API_KEY=process.env.TAVILY_API_KEY||'';
-          if(!TAVILY_API_KEY){ console.error('TAVILY_API_KEY is not set'); process.exit(1); }
-
-          function extractJsonFlexible(raw){
-            const t=(raw||'').trim().replace(/\u200B/g,'');
-            // try object
-            try{ const o=JSON.parse(t); return o; }catch{}
-            const fence=t.match(/```[a-zA-Z]*\s*([\s\S]*?)\s*```/); if(fence&&fence[1]){ try{ return JSON.parse(fence[1].trim()); }catch{} }
-            // try object slice
-            let f=t.indexOf('{'), l=t.lastIndexOf('}'); if(f!==-1&&l!==-1&&l>f){ const cand=t.slice(f,l+1); try{ return JSON.parse(cand); }catch{} }
-            // try array slice
-            f=t.indexOf('['); l=t.lastIndexOf(']'); if(f!==-1&&l!==-1&&l>f){ const cand=t.slice(f,l+1); try{ return JSON.parse(cand); }catch{} }
-            return null;
-          }
-          function stripCodeFence(s){
-            const t=String(s||'').trim();
-            const m=t.match(/^```[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*```\s*$/); if(m&&m[1]) return m[1].trim();
-            return t;
-          }
-
-          async function proposeQueries(body){
-            const sys='あなたは事実検証の専門家です。入力本文から検証が必要な固有名詞・数値・主張を抽出し、Tavily検索用に日本語の検索クエリを最大10件の配列で返してください。出力はJSON配列のみ。';
-            const { text } = await generateText({ model: anthropic(modelName), system: sys, prompt: String(body), temperature: 0, maxTokens: 2000 });
-            const arr = extractJsonFlexible(text||'');
-            return Array.isArray(arr) ? arr.map(String).filter(Boolean).slice(0,10) : [];
-          }
-
-          async function tavilySearch(q){
-            const res = await fetch('https://api.tavily.com/search', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ api_key: TAVILY_API_KEY, query: q, search_depth: 'advanced', max_results: 5, include_answer: true })
-            });
-            if(!res.ok){ return { query:q, results:[], answer:null }; }
-            const json = await res.json().catch(()=>({}));
-            return { query:q, results: Array.isArray(json.results)? json.results: [], answer: json.answer || null };
-          }
-
-          function formatEvidence(items){
-            const lines = [];
-            for(const it of items){
-              lines.push(`### 検索: ${it.query}`);
-              if(it.answer){ lines.push(`要約: ${it.answer}`); }
-              for(const r of it.results||[]){
-                const t = (r.title||'').toString();
-                const u = (r.url||'').toString();
-                const c = (r.content||'').toString().slice(0,500);
-                lines.push(`- [${t}](${u})\n  ${c}`);
-              }
-              lines.push('');
-            }
-            return lines.join('\n');
-          }
-
-          async function main(){
-            const queries = await proposeQueries(draft.draftBody||'');
-            const results = [];
-            for(const q of queries){ results.push(await tavilySearch(q)); }
-            const evidence = formatEvidence(results);
-            const sys=[
-              'あなたは事実検証の専門家です。以下の原稿（note記事の下書き）に対し、提供されたエビデンス（Tavily検索結果）に基づき、',
-              '誤情報の修正・低信頼出典の置換・信頼できる一次情報の本文内Markdownリンク埋め込みを行って、修正後の本文のみ返してください。',
-              '文体・構成は原稿を尊重し、必要に応じて本文末尾に参考文献セクションを追加してください。',
-            ].join('\n');
-            const prompt = [
-              '## 原稿', String(draft.draftBody||''), '', '## エビデンス（Tavily検索結果）', evidence
-            ].join('\n\n');
-            const { text } = await generateText({ model: anthropic(modelName), system: sys, prompt, temperature: 0.3, maxTokens: 30000 });
-            let body = stripCodeFence(text||'');
-            let title = process.env.TITLE || draft.title || '';
-            let tags = Array.isArray(draft.tags)? draft.tags: [];
-            const obj = extractJsonFlexible(body);
-            if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-              if (obj.title) title = String(obj.title);
-              const candidates = [obj.body, obj.draftBody, obj.content, obj.text];
-              const chosen = candidates.find(v=>typeof v==='string' && v.trim());
-              if (chosen) body = String(chosen);
-              if (Array.isArray(obj.tags)) tags = obj.tags.map(String);
-            }
-            body = stripCodeFence(body);
-            const out = { title, body, tags };
-            fs.writeFileSync('.note-artifacts/final.json', JSON.stringify(out,null,2));
-          }
-
-          await main();
+          PROMPT=$(cat <<EOF
+          あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
+          出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
+          {"title": "記事のタイトル", "draftBody": "記事の本文...", "tags": ["タグ1", "タグ2"]}
+          ---
+          テーマ: ${THEME}
+          想定読者: ${TARGET}
+          記事で伝えたいこと: ${MESSAGE}
+          読者に取ってほしい行動: ${CTA}
+          参考情報: ${RESEARCH_CONTEXT}
           EOF
-          node factcheck.mjs
+          )
 
-      - name: Upload fact-check artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: final-artifact
-          path: .note-artifacts/final.json
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}] }')
 
-      - name: Collect final
-        id: collect
-        run: |
-          title=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.note-artifacts/final.json','utf8')).title)")
-          b64=$(base64 -w 0 .note-artifacts/final.json 2>/dev/null || base64 .note-artifacts/final.json)
-          echo "title<<EOF" >> $GITHUB_OUTPUT
-          echo "$title" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-          echo "final_b64<<EOF" >> $GITHUB_OUTPUT
-          echo "$b64" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          # ListModels を呼んで利用可能なモデル一覧を取得
+          echo "Listing models..."
+          LIST_MODELS_RAW=$(curl -s "https://generativelanguage.googleapis.com/v1/models?key=${GOOGLE_API_KEY}" || echo "")
+          echo "Raw list models response:"
+          echo "$LIST_MODELS_RAW" | jq || true
+
+          # モデル名の候補を取り出す（ListModels 結果が取れない/空の場合はフォールバックリストを使う）
+          MODELS=$(echo "$LIST_MODELS_RAW" | jq -r '.models[].name' 2>/dev/null || true)
+          if [[ -z "$MODELS" ]]; then
+            echo "ListModels returned empty or failed — using fallback candidate model list."
+            MODELS="models/gemini-pro models/gemini-1.0-pro models/text-bison-001 models/chat-bison-001"
+          fi
+
+          API_RESPONSE=""
+          SUCCESS=0
+          for MODEL in $MODELS; do
+            # skip empty lines
+            if [[ -z "$MODEL" ]]; then
+              continue
+            fi
+            echo "Trying model: $MODEL"
+            RESP=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/${MODEL}:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD" || echo "")
+            echo "Response for ${MODEL}:"
+            echo "$RESP" | jq || true
+
+            # check error field
+            ERR_PRESENT=$(echo "$RESP" | jq -e 'has("error")' 2>/dev/null || echo "false")
+            if [[ "$ERR_PRESENT" == "true" ]]; then
+              echo "Model ${MODEL} returned an error, trying next candidate."
+              continue
+            fi
+
+            # try to extract content
+            CAND_TEXT=$(echo "$RESP" | jq -r '.candidates[0].content.parts[0].text' 2>/dev/null || echo "")
+            if [[ -n "$CAND_TEXT" && "$CAND_TEXT" != "null" ]]; then
+              API_RESPONSE="$RESP"
+              SUCCESS=1
+              echo "Model ${MODEL} succeeded."
+              break
+            else
+              echo "Model ${MODEL} did not return expected content, trying next."
+              continue
+            fi
+          done
+
+          if [[ "$SUCCESS" -ne 1 ]]; then
+            echo "Error: No model produced a valid response. Raw last response:"
+            echo "$RESP" | jq || true
+            exit 1
+          fi
+
+          # Log raw response for debugging
+          echo "Final raw API response:"
+          echo "$API_RESPONSE" | jq
+
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' 2>/dev/null || echo "")
+          if [[ -z "$FINAL_JSON" || "$FINAL_JSON" == "null" ]]; then
+            echo "Error: FINAL_JSON is empty or null after successful model call. Full response:"
+            echo "$API_RESPONSE" | jq || true
+            exit 1
+          fi
+
+          FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
+          echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
   post:
-    name: Post to note.com (Playwright)
-    needs: factcheck
+    name: note.comに投稿する
+    needs: research_and_write
     if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     env:
       IS_PUBLIC: ${{ github.event.inputs.is_public }}
-      STATE_JSON: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
-      START_URL: https://editor.note.com/new
-    outputs:
-      final_url: ${{ steps.publish.outputs.published_url || steps.publish.outputs.draft_url }}
+      STATE_JSON_STRING: ${{ secrets.NOTE_STORAGE_STATE_JSON }}
+      FINAL_JSON_B64: ${{ needs.research_and_write.outputs.final_json_b64 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-
       - name: Install Playwright
         run: |
           npm init -y
-          npm i playwright marked
-          npx playwright install --with-deps chromium | cat
-
-      - name: Prepare storageState
-        id: state
+          npm i playwright
+          npx playwright install --with-deps chromium
+      - name: Decode Final JSON and Post
         run: |
-          test -n "$STATE_JSON" || (echo "ERROR: NOTE_STORAGE_STATE_JSON secret is not set" && exit 1)
-          mkdir -p "$RUNNER_TEMP"
-          echo "$STATE_JSON" > "$RUNNER_TEMP/note-state.json"
-          echo "STATE_PATH=$RUNNER_TEMP/note-state.json" >> $GITHUB_OUTPUT
-
-      - name: Ensure jq (post)
-        run: |
-          if ! command -v jq >/dev/null 2>&1; then
-            sudo apt-get update -y
-            sudo apt-get install -y jq
-          fi
-
-      - name: Restore final
-        id: draft
-        env:
-          FINAL_B64: ${{ needs.factcheck.outputs.final_b64 }}
-        run: |
-          test -n "$FINAL_B64" || { echo "final_b64 output is empty"; exit 1; }
-          echo "$FINAL_B64" | base64 -d > final.json || echo "$FINAL_B64" | base64 --decode > final.json
-          echo "TITLE=$(jq -r .title final.json)" >> $GITHUB_OUTPUT
-          echo "TAGS=$(jq -r '.tags | join(", ")' final.json)" >> $GITHUB_OUTPUT
-
-      - name: Publish via Playwright (draft or public)
-        id: publish
-        env:
-          TITLE: ${{ steps.draft.outputs.TITLE }}
-          TAGS: ${{ steps.draft.outputs.TAGS }}
-          STATE_PATH: ${{ steps.state.outputs.STATE_PATH }}
-        run: |
-          # 本文は後続スクリプト内でMarkdownリンク→素URL化などの前処理を行う
-          cat > post.mjs <<'EOF'
+          echo "${FINAL_JSON_B64}" | base64 -d > final.json
+          node - <<'EOF'
           import { chromium } from 'playwright';
-          import { marked } from 'marked';
           import fs from 'fs';
-          import os from 'os';
-          import path from 'path';
-
-          function nowStr(){ const d=new Date(); const z=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}_${z(d.getHours())}-${z(d.getMinutes())}-${z(d.getSeconds())}`; }
-
-          const STATE_PATH=process.env.STATE_PATH;
-          const START_URL=process.env.START_URL||'https://editor.note.com/new';
-          const rawTitle=process.env.TITLE||'';
-          const rawFinal=JSON.parse(fs.readFileSync('final.json','utf8'));
-          const rawBody=String(rawFinal.body||'');
-          const TAGS=process.env.TAGS||'';
-          const IS_PUBLIC=String(process.env.IS_PUBLIC||'false')==='true';
-
-          if(!fs.existsSync(STATE_PATH)){ console.error('storageState not found:', STATE_PATH); process.exit(1); }
-
-          const ssDir=path.join(os.tmpdir(),'note-screenshots'); fs.mkdirSync(ssDir,{recursive:true}); const SS_PATH=path.join(ssDir,`note-post-${nowStr()}.png`);
-
-          function sanitizeTitle(t){
-            let s=String(t||'').trim();
-            s=s.replace(/^```[a-zA-Z0-9_-]*\s*$/,'').replace(/^```$/,'');
-            s=s.replace(/^#+\s*/,'');
-            s=s.replace(/^"+|"+$/g,'').replace(/^'+|'+$/g,'');
-            s=s.replace(/^`+|`+$/g,'');
-            s=s.replace(/^json$/i,'').trim();
-            // タイトルが波括弧や記号のみの時は無効として扱う
-            if (/^[\{\}\[\]\(\)\s]*$/.test(s)) s='';
-            if(!s) s='タイトル（自動生成）';
-            return s;
-          }
-          function deriveTitleFromMarkdown(md){
-            const lines=String(md||'').split(/\r?\n/);
-            for (const line of lines){
-              const l=line.trim();
-              if(!l) continue;
-              const m=l.match(/^#{1,3}\s+(.+)/); if(m) return sanitizeTitle(m[1]);
-              if(!/^```|^>|^\* |^- |^\d+\. /.test(l)) return sanitizeTitle(l);
-            }
-            return '';
-          }
-          function normalizeBullets(md){
-            // 先頭の中黒・ビュレットを箇条書きに正規化
-            return String(md||'')
-              .replace(/^\s*[•・]\s?/gm,'- ')
-              .replace(/^\s*◦\s?/gm,'  - ');
-          }
-          function unwrapParagraphs(md){
-            // 段落中の不必要な改行をスペースへ（見出し/リスト/引用/コードは除外）
-            const lines=String(md||'').split(/\r?\n/);
-            const out=[]; let buf=''; let inFence=false;
-            for(const raw of lines){
-              const line=raw.replace(/\u200B/g,'');
-              if(/^```/.test(line)){ inFence=!inFence; buf+=line+'\n'; continue; }
-              if(inFence){ buf+=line+'\n'; continue; }
-              if(/^\s*$/.test(line)){ if(buf) out.push(buf.trim()); out.push(''); buf=''; continue; }
-              // 箇条書きや番号付きの字下げ改行を一行に連結
-              if(/^(#{1,6}\s|[-*+]\s|\d+\.\s|>\s)/.test(line)){
-                if(buf){ out.push(buf.trim()); buf=''; }
-                // 次の数行が連続して単語単位の改行の場合は連結
-                out.push(line.replace(/\s+$/,''));
-                continue;
-              }
-              // 行頭が1文字や数文字で改行されているケース（縦伸び）を連結
-              if(buf){ buf += (/[。.!?)]$/.test(buf) ? '\n' : ' ') + line.trim(); }
-              else { buf = line.trim(); }
-            }
-            if(buf) out.push(buf.trim());
-            return out.join('\n');
-          }
-          function preferBareUrls(md){
-            const embedDomains=['openai.com','youtube.com','youtu.be','x.com','twitter.com','speakerdeck.com','slideshare.net','google.com','maps.app.goo.gl','gist.github.com'];
-            return String(md||'').replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,(m,text,url)=>{
-              try{
-                const u=new URL(url); const host=u.hostname.replace(/^www\./,'');
-                const isEmbed = embedDomains.some(d=>host.endsWith(d) || (url.includes('google.com/maps') && d.includes('google.com')));
-                return isEmbed ? `${text}\n${url}\n` : `${text} (${url})`;
-              }catch{return `${text} ${url}`;}
-            });
-          }
-          function isGarbageLine(line){
-            return /^[\s\{\}\[\]\(\)`]+$/.test(line || '');
-          }
-          function normalizeListItemSoftBreaks(md){
-            const lines=String(md||'').split(/\r?\n/);
-            const out=[]; let inItem=false;
-            const listStartRe=/^(\s*)(?:[-*+]\s|\d+\.\s)/;
-            for (let i=0;i<lines.length;i++){
-              const line=lines[i];
-              if (listStartRe.test(line)){
-                inItem=true;
-                out.push(line.replace(/\s+$/,''));
-                continue;
-              }
-              if (inItem){
-                // 空行 or 次のリスト開始でアイテム終端
-                if (!line.trim()) { out.push(line); inItem=false; continue; }
-                if (listStartRe.test(line)) { inItem=false; out.push(line); continue; }
-                // 継続行は1行へ連結
-                const last = out.pop() || '';
-                out.push(last + ' ' + line.trim());
-                continue;
-              }
-              out.push(line);
-            }
-            return out.join('\n');
-          }
-          function splitMarkdownBlocks(md){
-            const lines=String(md||'').split(/\r?\n/);
-            const blocks=[]; let cur=[]; let inFence=false; let fenceTag='';
-            for(const line of lines){
-              const m=line.match(/^```(.*)$/);
-              if(m){
-                if(!inFence){ inFence=true; fenceTag=m[1]||''; cur.push(line); }
-                else { inFence=false; fenceTag=''; cur.push(line); blocks.push(cur.join('\n')); cur=[]; continue; }
-              } else if(!inFence && line.trim()===''){ if(cur.length){ blocks.push(cur.join('\n')); cur=[]; continue; } }
-              else if(!inFence && isGarbageLine(line)) { continue; }
-              cur.push(line);
-            }
-            if(cur.length) blocks.push(cur.join('\n'));
-            return blocks.filter(b=>{ const t=b.trim(); return t.length>0 && !isGarbageLine(t); });
-          }
-          function mdToHtml(block){
-            // JSONが紛れ込んでしまった場合は本文候補のみ抽出
-            try{
-              const maybe = JSON.parse(block);
-              if (maybe && typeof maybe==='object' && !Array.isArray(maybe)){
-                const candidates=[maybe.body, maybe.draftBody, maybe.content, maybe.text];
-                const chosen=candidates.find(v=>typeof v==='string' && v.trim());
-                if (chosen) block = String(chosen);
-              }
-            }catch{}
-            const isList = /^\s*(?:[-*+]\s|\d+\.\s)/.test(block);
-            return String(marked.parse(block, { gfm:true, breaks: !isList, mangle:false, headerIds:false }) || '');
-          }
-          function htmlFromMarkdown(md){
-            // 全文を一括でHTML化（段落ベース）。リスト中の意図しない <br> を避けるため breaks=false
-            return String(marked.parse(md, { gfm:true, breaks:false, mangle:false, headerIds:false }) || '');
-          }
-          async function insertHTML(page, locator, html){
-            await locator.click();
-            await locator.evaluate((el, html) => {
-              el.focus();
-              const sel = window.getSelection();
-              const range = document.createRange();
-              range.selectNodeContents(el);
-              range.collapse(false);
-              sel.removeAllRanges();
-              sel.addRange(range);
-              document.execCommand('insertHTML', false, html);
-            }, html);
-          }
-
-          let TITLE=sanitizeTitle(rawTitle);
-          let preBody = preferBareUrls(rawBody);
-          preBody = normalizeBullets(preBody);
-          preBody = normalizeListItemSoftBreaks(preBody);
-          preBody = unwrapParagraphs(preBody);
-          if(!TITLE || TITLE==='タイトル（自動生成）'){
-            const d=deriveTitleFromMarkdown(preBody);
-            if(d) TITLE=d;
-          }
-          const blocks = splitMarkdownBlocks(preBody);
-
-          let browser, context, page;
-          try{
-            browser = await chromium.launch({ headless: true, args: ['--lang=ja-JP'] });
-            context = await browser.newContext({ storageState: STATE_PATH, locale: 'ja-JP' });
-            page = await context.newPage();
-            page.setDefaultTimeout(180000);
-
-            await page.goto(START_URL, { waitUntil: 'domcontentloaded' });
-            await page.waitForSelector('textarea[placeholder*="タイトル"]');
-            await page.fill('textarea[placeholder*="タイトル"]', TITLE);
-
-            const bodyBox = page.locator('div[contenteditable="true"][role="textbox"]').first();
-            await bodyBox.waitFor({ state: 'visible' });
-            const htmlAll = htmlFromMarkdown(preBody);
-            let pasted = false;
+          
+          (async () => {
+            let browser;
             try {
-              const origin = new URL(START_URL).origin;
-              await context.grantPermissions(['clipboard-read','clipboard-write'], { origin });
-              await page.evaluate(async (html, plain) => {
-                const item = new ClipboardItem({
-                  'text/html': new Blob([html], { type: 'text/html' }),
-                  'text/plain': new Blob([plain], { type: 'text/plain' }),
-                });
-                await navigator.clipboard.write([item]);
-              }, htmlAll, preBody);
-              await bodyBox.click();
-              await page.keyboard.press('Control+V');
-              await page.waitForTimeout(200);
-              pasted = true;
-            } catch (e) {
-              // クリップボード権限が無い場合のフォールバック
+              let finalJsonString = fs.readFileSync('final.json', 'utf-8');
+              if (!finalJsonString || finalJsonString.trim() === '') {
+                console.error('Error: Decoded final.json is empty.');
+                process.exit(1);
+              }
+              
+              // Sanitize: Remove markdown code block markers
+              // Handle ```json\n{...}\n``` or ```\n{...}\n``` or single backticks
+              const rawContent = finalJsonString;
+              finalJsonString = finalJsonString.trim();
+              
+              // Remove markdown code blocks (```json...``` or ```...```)
+              if (finalJsonString.startsWith('```')) {
+                const lines = finalJsonString.split('\n');
+                // Remove first line (```json or ```)
+                lines.shift();
+                // Remove last line if it's ```
+                if (lines[lines.length - 1].trim() === '```') {
+                  lines.pop();
+                }
+                finalJsonString = lines.join('\n').trim();
+              }
+              
+              // Remove single backticks wrapping if present
+              if (finalJsonString.startsWith('`') && finalJsonString.endsWith('`')) {
+                finalJsonString = finalJsonString.slice(1, -1).trim();
+              }
+              
+              // Save sanitized content for debugging
+              fs.writeFileSync('final.json.cleaned', finalJsonString);
+              
+              let finalJson;
+              try {
+                finalJson = JSON.parse(finalJsonString);
+              } catch (parseError) {
+                console.error('Error: Failed to parse JSON after sanitization.');
+                console.error('Parse error:', parseError.message);
+                console.error('--- Raw content (first 500 chars) ---');
+                console.error(rawContent.substring(0, 500));
+                console.error('--- Sanitized content (first 500 chars) ---');
+                console.error(finalJsonString.substring(0, 500));
+                // Save debug info to file
+                fs.writeFileSync('final.json.decode_error.txt', 
+                  `Parse Error: ${parseError.message}\n\n` +
+                  `Raw Content:\n${rawContent}\n\n` +
+                  `Sanitized Content:\n${finalJsonString}`
+                );
+                process.exit(1);
+              }
+              
+              const { title, draftBody } = finalJson;
+
+              if (!title || !draftBody) {
+                console.error('Error: title or draftBody is missing from the final JSON.');
+                process.exit(1);
+              }
+
+              const isPublic = process.env.IS_PUBLIC === 'true';
+              const statePath = 'state.json';
+              fs.writeFileSync(statePath, process.env.STATE_JSON_STRING || '{}');
+
+              browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext({ storageState: statePath });
+              const page = await context.newPage();
+              
+              console.log('Navigating to note.com...');
+              await page.goto('https://note.com/new/n', { waitUntil: 'domcontentloaded', timeout: 90000 });
+              
+              console.log('Waiting for title input...');
+              const titleSelector = 'textarea[aria-label="タイトル"]';
+              await page.waitForSelector(titleSelector, { state: 'visible', timeout: 60000 });
+              await page.fill(titleSelector, title);
+              
+              console.log('Waiting for body input...');
+              const bodySelector = 'div.o-editor_note__body';
+              await page.waitForSelector(bodySelector, { state: 'visible', timeout: 60000 });
+              await page.click(bodySelector);
+              await page.keyboard.type(draftBody);
+              
+              console.log('Title and body have been filled.');
+
+              if (isPublic) {
+                const publishButton = page.locator('button:has-text("公開する")').or(page.locator('button:has-text("公開設定")'));
+                await publishButton.click();
+                
+                const confirmButton = page.locator('div[role="dialog"] button:has-text("投稿")');
+                await confirmButton.waitFor({ state: 'visible', timeout: 10000 });
+                await confirmButton.click();
+              } else {
+                const draftButton = page.locator('button[data-name="save-button"]');
+                await draftButton.click();
+              }
+              
+              await page.waitForTimeout(7000); // Wait for save/publish action to complete
+              console.log(`Article "${title}" has been successfully processed.`);
+              await page.screenshot({ path: 'success_screenshot.png', fullPage: true });
+
+            } catch (error) {
+              console.error("An error occurred during Playwright execution:", error);
+              process.exit(1);
+            } finally {
+               if (browser) {
+                 await browser.close();
+               }
             }
-            if (!pasted) {
-              // 一括HTML挿入フォールバック
-              await insertHTML(page, bodyBox, htmlAll);
-              await page.waitForTimeout(100);
-            }
-
-            if(!IS_PUBLIC){
-              const saveBtn = page.locator('button:has-text("下書き保存"), [aria-label*="下書き保存"]').first();
-              await saveBtn.waitFor({ state: 'visible' });
-              if(await saveBtn.isEnabled()) { await saveBtn.click(); await page.locator('text=保存しました').waitFor({ timeout: 4000 }).catch(()=>{}); }
-              await page.screenshot({ path: SS_PATH, fullPage: true });
-              console.log('DRAFT_URL=' + page.url());
-              console.log('SCREENSHOT=' + SS_PATH);
-              process.exit(0);
-            }
-
-            const proceed = page.locator('button:has-text("公開に進む")').first();
-            await proceed.waitFor({ state: 'visible' });
-            for (let i=0;i<20;i++){ if (await proceed.isEnabled()) break; await page.waitForTimeout(100); }
-            await proceed.click({ force: true });
-
-            await Promise.race([
-              page.waitForURL(/\/publish/i).catch(() => {}),
-              page.locator('button:has-text("投稿する")').first().waitFor({ state: 'visible' }).catch(() => {}),
-            ]);
-
-            const tags=(TAGS||'').split(/[\n,]/).map(s=>s.trim()).filter(Boolean);
-            if(tags.length){
-              let tagInput=page.locator('input[placeholder*="ハッシュタグ"]');
-              if(!(await tagInput.count())) tagInput=page.locator('input[role="combobox"]').first();
-              await tagInput.waitFor({ state: 'visible' });
-              for(const t of tags){ await tagInput.click(); await tagInput.fill(t); await page.keyboard.press('Enter'); await page.waitForTimeout(120); }
-            }
-
-            const publishBtn = page.locator('button:has-text("投稿する")').first();
-            await publishBtn.waitFor({ state: 'visible' });
-            for (let i=0;i<20;i++){ if (await publishBtn.isEnabled()) break; await page.waitForTimeout(100); }
-            await publishBtn.click({ force: true });
-
-            await Promise.race([
-              page.waitForURL(u => !/\/publish/i.test(typeof u === 'string' ? u : u.toString()), { timeout: 20000 }).catch(() => {}),
-              page.locator('text=投稿しました').first().waitFor({ timeout: 8000 }).catch(() => {}),
-              page.waitForTimeout(5000),
-            ]);
-
-            await page.screenshot({ path: SS_PATH, fullPage: true });
-            const finalUrl=page.url();
-            console.log('PUBLISHED_URL=' + finalUrl);
-            console.log('SCREENSHOT=' + SS_PATH);
-          } finally {
-            try{ await page?.close(); }catch{}
-            try{ await context?.close(); }catch{}
-            try{ await browser?.close(); }catch{}
-          }
+          })();
           EOF
-          node post.mjs | tee post.log
-          url=$(grep '^PUBLISHED_URL=' post.log | tail -n1 | cut -d'=' -f2-)
-          draft=$(grep '^DRAFT_URL=' post.log | tail -n1 | cut -d'=' -f2-)
-          shot=$(grep '^SCREENSHOT=' post.log | tail -n1 | cut -d'=' -f2-)
-          if [ -n "$url" ]; then echo "published_url=$url" >> $GITHUB_OUTPUT; fi
-          if [ -n "$draft" ]; then echo "draft_url=$draft" >> $GITHUB_OUTPUT; fi
-          if [ -n "$shot" ]; then echo "screenshot=$shot" >> $GITHUB_OUTPUT; fi
-
-      - name: Upload screenshot (if any)
-        if: ${{ steps.publish.outputs.screenshot != '' }}
+      - name: Upload screenshot
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: note-screenshot
-          path: ${{ steps.publish.outputs.screenshot }}
-
+          path: "*.png"
+      - name: Upload debug files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: json-debug-files
+          path: |
+            final.json
+            final.json.cleaned
+            final.json.decode_error.txt

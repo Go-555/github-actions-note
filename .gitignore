@@ -3,3 +3,9 @@ note-state.json
 
 # Node.js
 node_modules/
+
+# Debug files
+final.json.cleaned
+final.json.decode_error.txt
+final.json.raw
+final.json.tmp

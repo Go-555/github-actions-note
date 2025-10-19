@@ -513,7 +513,28 @@ jobs:
           FINAL_B64: ${{ needs.factcheck.outputs.final_b64 }}
         run: |
           test -n "$FINAL_B64" || { echo "final_b64 output is empty"; exit 1; }
-          echo "$FINAL_B64" | base64 -d > final.json || echo "$FINAL_B64" | base64 --decode > final.json
+          echo "$FINAL_B64" | base64 -d > final.json.raw || echo "$FINAL_B64" | base64 --decode > final.json.raw
+          
+          # Sanitize JSON: Remove markdown code block markers if present
+          cat final.json.raw | sed -e '1{/^```/d}' -e '$s/```$//' | sed '/^[[:space:]]*$/d' > final.json.tmp
+          
+          # Check if it's still wrapped in backticks and remove them
+          if head -n1 final.json.tmp | grep -q '^`' && tail -n1 final.json.tmp | grep -q '`$'; then
+            sed '1s/^`//' final.json.tmp | sed '$s/`$//' > final.json
+          else
+            mv final.json.tmp final.json
+          fi
+          
+          # Verify JSON is valid before proceeding
+          if ! jq empty final.json 2>/dev/null; then
+            echo "Error: JSON is invalid after sanitization"
+            echo "Raw content:"
+            cat final.json.raw
+            echo "Sanitized content:"
+            cat final.json
+            exit 1
+          fi
+          
           echo "TITLE=$(jq -r .title final.json)" >> $GITHUB_OUTPUT
           echo "TAGS=$(jq -r '.tags | join(", ")' final.json)" >> $GITHUB_OUTPUT
 
