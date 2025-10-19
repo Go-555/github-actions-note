@@ -66,9 +66,13 @@ jobs:
       - name: Generate Article
         id: collect
         run: |
+          set -euo pipefail
+
+          # TAVILY 検索
           SEARCH_PAYLOAD=$(jq -n --arg key "$TAVILY_API_KEY" --arg query "${THEME}" '{api_key: $key, query: $query, search_depth: "basic", max_results: 5}')
-          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search)
-          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.')
+          TAVILY_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" -d "$SEARCH_PAYLOAD" https://api.tavily.com/search || echo "")
+          RESEARCH_CONTEXT=$(echo "$TAVILY_RESPONSE" | jq -r '.results[] | .content' | jq -s -R '.' 2>/dev/null || echo "[]")
+
           PROMPT=$(cat <<EOF
           あなたはプロのWebライターです。以下の指示に基づき、note.com向けの魅力的な長文記事を生成してください。
           出力は、必ず下記のJSON形式のみで返してください。他のテキストは一切含めないでください。
@@ -81,20 +85,71 @@ jobs:
           参考情報: ${RESEARCH_CONTEXT}
           EOF
           )
-          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}]}')
-          API_RESPONSE=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/models/gemini-pro:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD")
 
-          # Log raw response for debugging
-          echo "Raw API response:"
-          echo "$API_RESPONSE" | jq
+          JSON_PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{contents: [{parts: [{text: $prompt}]}] }')
 
-          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text')
+          # ListModels を呼んで利用可能なモデル一覧を取得
+          echo "Listing models..."
+          LIST_MODELS_RAW=$(curl -s "https://generativelanguage.googleapis.com/v1/models?key=${GOOGLE_API_KEY}" || echo "")
+          echo "Raw list models response:"
+          echo "$LIST_MODELS_RAW" | jq || true
 
-          if [[ -z "$FINAL_JSON" || "$FINAL_JSON" == "null" ]]; then
-            echo "Error: FINAL_JSON is empty or null."
-            echo "Check API key and response format."
+          # モデル名の候補を取り出す（ListModels 結果が取れない/空の場合はフォールバックリストを使う）
+          MODELS=$(echo "$LIST_MODELS_RAW" | jq -r '.models[].name' 2>/dev/null || true)
+          if [[ -z "$MODELS" ]]; then
+            echo "ListModels returned empty or failed — using fallback candidate model list."
+            MODELS="models/gemini-pro models/gemini-1.0-pro models/text-bison-001 models/chat-bison-001"
+          fi
+
+          API_RESPONSE=""
+          SUCCESS=0
+          for MODEL in $MODELS; do
+            # skip empty lines
+            if [[ -z "$MODEL" ]]; then
+              continue
+            fi
+            echo "Trying model: $MODEL"
+            RESP=$(curl -s -X POST -H "Content-Type: application/json" "https://generativelanguage.googleapis.com/v1/${MODEL}:generateContent?key=${GOOGLE_API_KEY}" -d "$JSON_PAYLOAD" || echo "")
+            echo "Response for ${MODEL}:"
+            echo "$RESP" | jq || true
+
+            # check error field
+            ERR_PRESENT=$(echo "$RESP" | jq -e 'has("error")' 2>/dev/null || echo "false")
+            if [[ "$ERR_PRESENT" == "true" ]]; then
+              echo "Model ${MODEL} returned an error, trying next candidate."
+              continue
+            fi
+
+            # try to extract content
+            CAND_TEXT=$(echo "$RESP" | jq -r '.candidates[0].content.parts[0].text' 2>/dev/null || echo "")
+            if [[ -n "$CAND_TEXT" && "$CAND_TEXT" != "null" ]]; then
+              API_RESPONSE="$RESP"
+              SUCCESS=1
+              echo "Model ${MODEL} succeeded."
+              break
+            else
+              echo "Model ${MODEL} did not return expected content, trying next."
+              continue
+            fi
+          done
+
+          if [[ "$SUCCESS" -ne 1 ]]; then
+            echo "Error: No model produced a valid response. Raw last response:"
+            echo "$RESP" | jq || true
             exit 1
           fi
+
+          # Log raw response for debugging
+          echo "Final raw API response:"
+          echo "$API_RESPONSE" | jq
+
+          FINAL_JSON=$(echo "$API_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' 2>/dev/null || echo "")
+          if [[ -z "$FINAL_JSON" || "$FINAL_JSON" == "null" ]]; then
+            echo "Error: FINAL_JSON is empty or null after successful model call. Full response:"
+            echo "$API_RESPONSE" | jq || true
+            exit 1
+          fi
+
           FINAL_JSON_B64=$(echo -n "$FINAL_JSON" | base64 -w 0)
           echo "final_json_b64=${FINAL_JSON_B64}" >> $GITHUB_OUTPUT
 
