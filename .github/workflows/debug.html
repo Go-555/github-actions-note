@@ -1,0 +1,10 @@
+- name: Upload debug artifacts
+  if: ${{ always() }}
+  uses: actions/upload-artifact@v4
+  with:
+    name: note-debug-${{ github.run_id }}
+    path: |
+      post.log
+      debug.html
+      debug.png
+      trace.zip
